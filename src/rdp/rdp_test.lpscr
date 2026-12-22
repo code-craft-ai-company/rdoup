@@ -3,11 +3,13 @@
 # Remote Desktop's parts against the worked examples of Microsoft's specifications.
 
 from debug.assert import (expect, expectEq, expectThrows);
-from base.wire import (toHex, fromHex, utf8);
+from base.cursor import (Cursor, INVERT);
+from base.wire import (ProtocolError, toHex, fromHex, utf8);
 from rdp.clipboard import (ClipboardChannel);
 from rdp.der import (element, field, fieldOf, find, integer, numberOf);
 from rdp.ntlm import (passwordKey, proveV2, utf16);
 from rdp.planar import (unpackPlanar);
+from rdp.pointer import (POINTER_AGAIN, POINTER_COLOUR, PointerShapes, unpackPointer);
 from rdp.rle import (toPixel, unpackPlain, unpackRle);
 from rdp.scancode import (EXTENDED, scanCodeOf, typesAsUs);
 
@@ -108,6 +110,49 @@ safe func test_clipboard_from_there(): void {
         },
     }
     expect(channel.takeText().is_none(), "only once");
+}
+
+func test_pointer_shapes(): void {
+    # two rows of two; the lower row comes first in both bitmaps, and a row has an even number of bytes
+    let colours = fromHex("0000ff 000000" + "ffffff 000000");
+    let pixels = unpackPointer(colours, fromHex("4000 c000"), 2, 2, 24);
+    expect(pixels == [INVERT, 0, 0xffff0000, 0], "inverted and clear above, red and clear below");
+    let alpha = unpackPointer(fromHex("80402010 00000000"), [], 2, 1, 32);
+    expect(alpha == [0x10204080, 0], "a real alpha");
+    let old = unpackPointer(fromHex("8000 0000"), fromHex("8000 4000"), 2, 2, 1);
+    expect(old == [INVERT, 0xff000000, 0xff000000, 0], "black and white starts at the top");
+}
+
+safe func test_pointer_updates(): void {
+    let shapes = PointerShapes();
+    # number 3, pointing with (1, 0), one white pixel
+    let white = fromHex("0300 0100 0000 0100 0100 0200 0400 ffffff00 0000");
+    shapes.read(POINTER_COLOUR, white);
+    expectEq(shapeOf(shapes.take()), "1 x 1 at 1", "the new shape");
+    expectEq(shapeOf(shapes.take()), "no change", "only once");
+    shapes.readLong(fromHex("0100 0000 00000000"));
+    expectEq(shapeOf(shapes.take()), "0 x 0 at 0", "hidden");
+    shapes.readLong(fromHex("0100 0000 007f0000"));
+    expectEq(shapeOf(shapes.take()), "arrow", "the system's own");
+    shapes.readLong(fromHex("0700 0000 0300"));
+    expectEq(shapeOf(shapes.take()), "1 x 1 at 1", "asked for by its number");
+    var refused = false;
+    try {
+        shapes.read(POINTER_AGAIN, [20, 0]);
+    } catch (ProtocolError as problem) {
+        refused = true;
+    }
+    expect(refused, "no such number");
+}
+
+func shapeOf(change: Option[Cursor]): string {
+    return match change {
+        None => "no change",
+        Some(cursor) => match cursor {
+            Cursor.Arrow => "arrow",
+            Cursor.Picture(picture) => i"{$ picture.width $} x {$ picture.height $} at {$ picture.hotX $}",
+        },
+    };
 }
 
 func test_ntlm_v2_example(): void {

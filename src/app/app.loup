@@ -14,8 +14,8 @@ from loup.ui.error import (UiError);
 from loup.ui.fixed import (DeviceRect, Fixed, Point, Size);
 from loup.ui.mem import (TextByteSource);
 from loup.ui.backend.common.frameclient import (FrameClient);
-from loup.ui.backend.contract import (FrameInputs, InputEvent, Platform, WheelUnit, KEY_ALT, KEY_CTRL, KEY_DELETE, KEY_END,
-    KEY_HOME, MOD_ALT, MOD_CTRL, inputCount, inputEvent, inputRecord);
+from loup.ui.backend.contract import (CursorShape, FrameInputs, InputEvent, Platform, WheelUnit, KEY_ALT, KEY_CTRL, KEY_DELETE,
+    KEY_END, KEY_HOME, MOD_ALT, MOD_CTRL, inputCount, inputEvent, inputRecord);
 from loup.ui.core.frame import (DamageSet, damageAdd, damageFinish, damageNone);
 from loup.ui.core.ports import (Ports);
 from loup.ui.core.ui import (Ui, surfaceRect);
@@ -27,6 +27,7 @@ from app.clipboard import (LocalClipboard);
 from app.connection import (Connection);
 from app.form import (Form, FormState, Wish, buildForm, fieldText);
 from app.keys import (Keyboard);
+from app.pointer import (DrawnPointer);
 from app.sessions import (openSession);
 from app.trust import (KnownComputers, Standing);
 from app.viewport import (Viewport, fit, toRemote, toWindow, windowRow);
@@ -78,6 +79,9 @@ pub class App {
     var quiet: int = 0;
     let clipboard: LocalClipboard;
     let keyboard: Keyboard;
+    let drawnPointer: DrawnPointer;
+    ## Whether the window system's own pointer is hidden.
+    var arrowHidden: bool = false;
     var buttons: int = 0;
     ## The wheel's movement that does not make a whole notch yet.
     var turned: Fixed = Fixed.zero();
@@ -91,6 +95,7 @@ pub class App {
         this.known = KnownComputers(host.folder);
         this.size = Size.zero();
         this.keyboard = Keyboard();
+        this.drawnPointer = DrawnPointer();
         this.clipboard = LocalClipboard();
         this.view = fit(1, 1, 1, 1);
     }
@@ -191,6 +196,9 @@ pub class App {
                 this.scale = scale;
                 this.viewFor = -1;
             },
+            InputEvent.PointerLeave => {
+                this.drawnPointer.leave();
+            },
             InputEvent.FocusIn => {
                 # something may have been copied in another window
                 this.clipboard.look();
@@ -216,7 +224,8 @@ pub class App {
         return toRemote(this.view, (at.x * this.scale).floor(), (at.y * this.scale).floor());
     }
 
-    func pointer(session: RemoteSession, at: Point): void {
+    safe func pointer(session: RemoteSession, at: Point): void {
+        this.drawnPointer.moveTo((at.x * this.scale).floor(), (at.y * this.scale).floor());
         let (x, y) = this.remotePoint(at);
         session.pointer(x, y, this.buttons);
     }
@@ -248,9 +257,20 @@ pub class App {
         safe {
             dirty = screen.takeDirty();
         }
-        if (this.viewFor != screen.resizes()) {
+        let resized = this.viewFor != screen.resizes();
+        if (resized) {
             this.view = fit(screen.width(), screen.height(), width, height);
             this.viewFor = screen.resizes();
+        }
+        match session.takeCursor() {
+            Some(cursor) => {
+                this.drawnPointer.change(cursor);
+            },
+            None => {},
+        }
+        # the pointer goes to its place before anything is drawn, since each row takes its part of it along
+        let moved = this.drawnPointer.settle(this.view.shown);
+        if (resized) {
             this.clear(window);
             this.draw(session, this.view.shown);
             changed = window;
@@ -261,6 +281,12 @@ pub class App {
         var damage = damageNone();
         if (not changed.isEmpty()) {
             damageAdd(edits: damage, rectOf(changed), rectOf(window));
+        }
+        for (part in moved) {
+            this.draw(session, part);
+            damageAdd(edits: damage, rectOf(part), rectOf(window));
+        }
+        if (not changed.isEmpty() or moved.len() > 0) {
             damageFinish(edits: damage);
         }
         return damage;
@@ -292,7 +318,7 @@ pub class App {
             var x = area.x;
             while (x < area.x + area.w) {
                 let count = shorter(area.x + area.w - x, TILE);
-                let row = windowRow(screen, this.view, x, y, count);
+                let row = this.drawnPointer.cover(windowRow(screen, this.view, x, y, count), x, y);
                 for (i in 0..count) {
                     tile.px[i] = row[i];
                 }
@@ -340,6 +366,7 @@ pub class App {
                             this.scale = windowScale(ui.core.windows, 0);
                         }
                         if (this.remote) {
+                            this.hideArrow(ui.core.ports, this.drawnPointer.hidesArrow());
                             this.clipboard.exchange(edits: ui, connection.session)?;
                         }
                     },
@@ -351,6 +378,21 @@ pub class App {
             None => {},
         }
         return Ok(());
+    }
+
+    ## Hides the window system's own pointer, or shows it again.
+    modifier func hideArrow(ports: Ports, hide: bool): void {
+        if (hide == this.arrowHidden) {
+            return;
+        }
+        this.arrowHidden = hide;
+        match ports.cursor {
+            Some(port) => {
+                let setShape = port.setShape;
+                setShape(ports.ctx, if (hide) { CursorShape.None } else { CursorShape.Default });
+            },
+            None => {},
+        }
     }
 
     ## Asks the user about a certificate, unless this computer showed the same one before.
@@ -408,6 +450,8 @@ pub class App {
         this.disconnect();
         if (this.remote) {
             this.remote = false;
+            this.hideArrow(ui.core.ports, false);
+            this.drawnPointer.reset();
             # the form has not been drawn, nor heard of a new size, since the remote screen covered it
             windowResize(edits: ui.core.windows, 0, this.size, this.scale);
             windowRepaint(edits: ui.core.windows, 0);

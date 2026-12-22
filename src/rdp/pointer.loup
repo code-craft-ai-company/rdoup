@@ -1,0 +1,187 @@
+@mode(host.dual)
+
+# rdp.pointer: the shapes of the mouse pointer (MS-RDPBCGR 2.2.9.1.1.4).
+#
+# A shape comes as two bitmaps, as Windows has drawn pointers since its first version. The AND mask has a bit for each
+# pixel that keeps the screen; the XOR bitmap has the colours. A kept pixel with a colour that is not black is inverted.
+# Pictures of 32 bits a pixel have a real alpha instead.
+#
+# The server numbers its shapes, and later asks for one again by its number.
+
+from base.cursor import (Cursor, CursorPicture, HIDDEN, INVERT);
+from base.wire import (ProtocolError, Reader);
+from rdp.rle import (toPixel);
+
+## Updates in the short form.
+pub const POINTER_HIDDEN: int = 5;
+pub const POINTER_ARROW: int = 6;
+pub const POINTER_COLOUR: int = 9;
+pub const POINTER_AGAIN: int = 10;
+pub const POINTER_NEW: int = 11;
+
+## The same in the long form, each after two bytes of its own.
+const LONG_SYSTEM: int = 1;
+const LONG_COLOUR: int = 6;
+const LONG_AGAIN: int = 7;
+const LONG_NEW: int = 8;
+
+## How many shapes the client promised to keep.
+pub const SHAPES_KEPT: int = 20;
+const LARGEST_SIDE: int = 96;
+
+pub class PointerShapes {
+    var kept: list[CursorPicture] = [];
+    ## The shape to change to, until the program takes it.
+    var next: Option[Cursor] = None;
+
+    new() {
+        for (i in 0..SHAPES_KEPT) {
+            this.kept.push(HIDDEN);
+        }
+    }
+
+    pub modifier func take(): Option[Cursor] {
+        let cursor = this.next;
+        this.next = None;
+        return cursor;
+    }
+
+    ## Reads an update in the short form. Other kinds, such as a server that moves the pointer, are ignored.
+    pub modifier func read(kind: int, data: list[int]): void {
+        let input = Reader(data);
+        safe {
+            if (kind == POINTER_HIDDEN) {
+                this.next = Some(Cursor.Picture(picture = HIDDEN));
+            } else if (kind == POINTER_ARROW) {
+                this.next = Some(Cursor.Arrow);
+            } else if (kind == POINTER_COLOUR) {
+                this.keep(input, 24);
+            } else if (kind == POINTER_NEW) {
+                this.keep(input, input.u16le());
+            } else if (kind == POINTER_AGAIN) {
+                this.next = Some(Cursor.Picture(picture = this.kept[place(input.u16le())]));
+            }
+        }
+    }
+
+    ## Reads an update in the long form.
+    pub modifier func readLong(data: list[int]): void {
+        let input = Reader(data);
+        safe {
+            let kind = input.u16le();
+            input.skip(2);
+            if (kind == LONG_SYSTEM) {
+                # zero is no pointer, and the only other one is the arrow
+                this.read(if (input.u32le() == 0) { POINTER_HIDDEN } else { POINTER_ARROW }, []);
+            } else if (kind == LONG_COLOUR) {
+                this.read(POINTER_COLOUR, input.rest());
+            } else if (kind == LONG_AGAIN) {
+                this.read(POINTER_AGAIN, input.rest());
+            } else if (kind == LONG_NEW) {
+                this.read(POINTER_NEW, input.rest());
+            }
+        }
+    }
+
+    ## Reads a shape, keeps it under its number and changes to it.
+    safe modifier func keep(source: Reader, depth: int): void {
+        let input = source;
+        let number = place(input.u16le());
+        let hotX = input.u16le();
+        let hotY = input.u16le();
+        let width = input.u16le();
+        let height = input.u16le();
+        if (width > LARGEST_SIDE or height > LARGEST_SIDE) {
+            throw ProtocolError("the server sent a pointer that is too large");
+        }
+        let maskSize = input.u16le();
+        let colourSize = input.u16le();
+        let colours = input.take(colourSize);
+        let mask = input.take(maskSize);
+        let picture = CursorPicture(
+            width = width,
+            height = height,
+            hotX = hotX,
+            hotY = hotY,
+            pixels = unpackPointer(colours, mask, width, height, depth)
+        );
+        this.kept[number] = picture;
+        this.next = Some(Cursor.Picture(picture = picture));
+    }
+}
+
+func place(number: int): int {
+    if (number >= SHAPES_KEPT) {
+        throw ProtocolError("the server numbered a pointer higher than was agreed");
+    }
+    return number;
+}
+
+func bitAt(data: list[int], start: int, x: int): int {
+    return (data[start + x // 8] >> (7 - x % 8)) & 1;
+}
+
+## The bytes of a row of `bits` bits, filled up to an even number.
+func rowSize(bits: int): int {
+    return (bits + 15) // 16 * 2;
+}
+
+## Joins the two bitmaps of a pointer. Their lowest row is first, except when the colours are black and white.
+pub func unpackPointer(colours: list[int], mask: list[int], width: int, height: int, depth: int): list[int] {
+    if (depth != 1 and depth != 15 and depth != 16 and depth != 24 and depth != 32) {
+        throw ProtocolError(i"the server sent a pointer of {$ depth $} bits a pixel");
+    }
+    # the mask may be missing when the picture has an alpha
+    let masked = mask.len() > 0 or depth != 32;
+    let stride = rowSize(width * (if (depth == 15) { 16 } else { depth }));
+    let maskStride = rowSize(width);
+    if (colours.len() < stride * height or (masked and mask.len() < maskStride * height)) {
+        throw ProtocolError("a pointer was cut short");
+    }
+    let hasAlpha = depth == 32 and anyAlpha(colours);
+    var out: list[int] = [];
+    for (y in 0..height) {
+        let row = if (depth == 1) { y } else { height - 1 - y };
+        for (x in 0..width) {
+            let colour = colourAt(colours, row * stride, x, depth);
+            let kept = if (masked) { bitAt(mask, row * maskStride, x) == 1 } else { false };
+            if (hasAlpha and colour >> 24 != 0) {
+                out.push(colour);
+            } else if (hasAlpha) {
+                out.push(0);
+            } else if (not kept) {
+                out.push(0xff000000 | colour);
+            } else if ((colour & 0xffffff) == 0) {
+                out.push(0);
+            } else {
+                out.push(INVERT);
+            }
+        }
+    }
+    return out;
+}
+
+func anyAlpha(colours: list[int]): bool {
+    var i = 3;
+    while (i < colours.len()) {
+        if (colours[i] != 0) {
+            return true;
+        }
+        i = i + 4;
+    }
+    return false;
+}
+
+## The colour of pixel `x` of the row that starts at `start`; with 32 bits, its alpha too.
+func colourAt(data: list[int], start: int, x: int, depth: int): int {
+    if (depth == 1) {
+        return if (bitAt(data, start, x) == 1) { 0xffffff } else { 0 };
+    }
+    if (depth <= 16) {
+        let at = start + x * 2;
+        return toPixel(data[at] | (data[at + 1] << 8), depth) & 0xffffff;
+    }
+    let at = start + x * (depth // 8);
+    let colour = data[at] | (data[at + 1] << 8) | (data[at + 2] << 16);
+    return if (depth == 32) { colour | (data[at + 3] << 24) } else { colour };
+}

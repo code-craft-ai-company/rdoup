@@ -7,8 +7,10 @@ from debug.assert import (expect, expectEq);
 from loup.ui.backend.contract import (KEY_ENTER, KEY_CTRL, KEY_SHIFT, KEY_UNIDENTIFIED, MOD_CTRL, MOD_SHIFT);
 from app.address import (parseAddress, Protocol);
 from app.keys import (Keyboard);
+from app.pointer import (DrawnPointer);
 from app.trust import (KnownComputers, Standing);
 from app.viewport import (fit, toRemote, toWindow, windowRow);
+from base.cursor import (Cursor, CursorPicture, INVERT);
 from base.framebuffer import (Area, Framebuffer, rgb, BLACK);
 from base.session import (Key, Phase, RemoteSession);
 from base.text import (codePoints);
@@ -125,11 +127,37 @@ class KeyLog implements RemoteSession {
         this.log = this.log + i"{$ sign $}{$ key.code $}/{$ key.glyph $} ";
     }
 
+    pub modifier func takeCursor(): Option[Cursor] {
+        return None;
+    }
+
     pub modifier func offerText(text: list[int]): void {}
 
     pub modifier func takeText(): Option[list[int]] {
         return None;
     }
+}
+
+safe func test_pointer_is_drawn_over_the_screen(): void {
+    let pointer = DrawnPointer();
+    let shown = Area(x = 10, y = 0, w = 100, h = 50);
+    pointer.moveTo(20, 5);
+    expectEq(pointer.settle(shown).len(), 0, "the arrow is not drawn here");
+    let half = 0x80ffffff;
+    pointer.change(Cursor.Picture(picture = CursorPicture(width = 2, height = 1, hotX = 1, hotY = 0, pixels = [half, INVERT])));
+    expectEq(pointer.settle(shown).len(), 1, "drawn where it is");
+    expect(pointer.hidesArrow(), "one pointer at a time");
+    let row = pointer.cover([BLACK, BLACK, BLACK, BLACK], 18, 5);
+    expect(row == [BLACK, 0xff808080, 0xffffffff, BLACK], "half white, then inverted");
+    expect(pointer.cover([BLACK, BLACK], 18, 6) == [BLACK, BLACK], "nothing below it");
+    pointer.moveTo(10, 5);
+    let parts = pointer.settle(shown);
+    expectEq(parts.len(), 2, "where it was and where it is");
+    expectEq(parts[1].w, 1, "cut off at the edge of the screen");
+    expect(pointer.cover([BLACK, BLACK], 10, 5) == [0xffffffff, BLACK], "its right half");
+    pointer.moveTo(9, 5);
+    expect(not pointer.hidesArrow(), "beside the screen the arrow is back");
+    expectEq(pointer.settle(shown).len(), 1, "taken away");
 }
 
 func test_typed_key_carries_its_text(): void {

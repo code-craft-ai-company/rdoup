@@ -10,6 +10,7 @@
 # Nothing about the user is sent before the server's certificate is trusted, except the user name, which the protocol
 # puts in its very first message and which RDOUP therefore leaves out there.
 
+from base.cursor import (Cursor);
 from base.framebuffer import (Area, Framebuffer);
 from base.queue import (ByteQueue);
 from base.session import (Key, Login, Phase, RemoteSession, LEFT_BUTTON, MIDDLE_BUTTON, RIGHT_BUTTON);
@@ -21,10 +22,12 @@ from rdp.connect import (PROTOCOL_HYBRID, attachUser, checkJoined, connectionReq
 from rdp.credssp import (CredSsp);
 from rdp.der import (measure);
 from rdp.planar import (unpackPlanar);
+from rdp.pointer import (PointerShapes);
 from rdp.rle import (toPixel, unpackPlain, unpackRle);
 from rdp.scancode import (EXTENDED, scanCodeOf, typesAsUs);
 from rdp.share import (CONFIRM_ACTIVE, CONTROL_COOPERATE, CONTROL_REQUEST, DATA, DATA_CONTROL, DATA_ERROR_INFO,
-    DATA_FONT_LIST, DATA_FONT_MAP, DATA_SYNCHRONIZE, DATA_UPDATE, DEACTIVATE_ALL, DEMAND_ACTIVE, LARGEST_UPDATE,
+    DATA_FONT_LIST, DATA_FONT_MAP, DATA_POINTER, DATA_SYNCHRONIZE, DATA_UPDATE, DEACTIVATE_ALL, DEMAND_ACTIVE,
+    LARGEST_UPDATE,
     Licence, Offer, SECURITY_LICENCE, clientInfo, confirm, dataMessage, explainEnd, noLicence, readLicence, readOffer,
     shareMessage);
 from tls.client import (TlsClient, TlsState);
@@ -96,6 +99,7 @@ pub class RdpSession implements RemoteSession {
     var offer: Offer = Offer(shareId = 0, width = 0, height = 0, unicode = false, fastInput = false);
     ## The parts so far of an update that came in several.
     let parts: ByteQueue;
+    let pointers: PointerShapes;
     ## Why the server said it would hang up.
     var farewell: string = "";
     var buttons: int = 0;
@@ -113,6 +117,7 @@ pub class RdpSession implements RemoteSession {
         this.input = ByteQueue();
         this.parts = ByteQueue();
         this.clipboard = ClipboardChannel();
+        this.pointers = PointerShapes();
         this.output = connectionRequest("");
     }
 
@@ -487,6 +492,8 @@ pub class RdpSession implements RemoteSession {
         input.skip(2);
         if (kind == DATA_UPDATE) {
             this.readUpdate(input.rest());
+        } else if (kind == DATA_POINTER) {
+            this.pointers.readLong(input.rest());
         } else if (kind == DATA_FONT_MAP) {
             this.stage = Stage.Active;
             this.current = Phase.Running;
@@ -520,6 +527,8 @@ pub class RdpSession implements RemoteSession {
                 let whole = this.parts.takeAll();
                 if (kind == UPDATE_BITMAP) {
                     this.readUpdate(whole);
+                } else {
+                    this.pointers.read(kind, whole);
                 }
             }
         }
@@ -638,6 +647,14 @@ pub class RdpSession implements RemoteSession {
                 this.sendClipboard();
             }
         }
+    }
+
+    pub modifier func takeCursor(): Option[Cursor] {
+        var cursor: Option[Cursor] = None;
+        safe {
+            cursor = this.pointers.take();
+        }
+        return cursor;
     }
 
     pub modifier func takeText(): Option[list[int]] {

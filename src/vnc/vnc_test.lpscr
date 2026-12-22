@@ -3,6 +3,7 @@
 # The VNC session against a scripted server: each test plays the server's side of RFC 6143 byte by byte.
 
 from debug.assert import (expect, expectEq);
+from base.cursor import (Cursor);
 from base.framebuffer import (rgb);
 from base.inflate import (Inflater);
 from base.session import (Phase, Login, Key, LEFT_BUTTON, RIGHT_BUTTON);
@@ -178,6 +179,31 @@ func test_input_messages(): void {
         expectEq(toHex(s.takeOutput()), "051000020000" + "050000020000", "a notch down is a click of button 5");
         s.key(Key(code = 65, glyph = 65), true);
         expectEq(toHex(s.takeOutput()), "0401000000000041", "a capital A");
+    }
+}
+
+func test_pointer_shape(): void {
+    let s = opened();
+    # a pointer of 2 x 1 that points with (1, 0): a red pixel, and one that the mask leaves out
+    exchange(edits: s, "0000 0001 0001 0000 0002 0001 ffffff11 0000ff00 ffffff00 80");
+    safe {
+        match s.takeCursor() {
+            Some(cursor) => {
+                match cursor {
+                    Cursor.Picture(picture) => {
+                        expectEq(picture.hotX, 1, "the pixel that points");
+                        expect(picture.pixels == [0xffff0000, 0], "red and clear");
+                    },
+                    Cursor.Arrow => {
+                        expect(false, "not the arrow");
+                    },
+                }
+            },
+            None => {
+                expect(false, "a new shape");
+            },
+        }
+        expect(s.takeCursor().is_none(), "only once");
     }
 }
 

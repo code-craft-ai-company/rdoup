@@ -6,6 +6,7 @@
 from base.session import (Login);
 from base.wire import (ProtocolError, Reader, Writer);
 from rdp.ntlm import (utf16);
+from rdp.pointer import (SHAPES_KEPT);
 
 pub const DEMAND_ACTIVE: int = 1;
 pub const CONFIRM_ACTIVE: int = 3;
@@ -15,6 +16,7 @@ pub const DATA: int = 7;
 pub const DATA_UPDATE: int = 2;
 pub const DATA_CONTROL: int = 20;
 pub const DATA_SYNCHRONIZE: int = 31;
+pub const DATA_POINTER: int = 27;
 pub const DATA_FONT_LIST: int = 39;
 pub const DATA_FONT_MAP: int = 40;
 pub const DATA_ERROR_INFO: int = 47;
@@ -250,7 +252,8 @@ safe func putAbilities(target: Writer, offer: Offer): void {
     out.zeros(52);
 
     startAbility(out, CAN_POINTER, 6);
-    putShorts(out, [1, 20, 20]);
+    # shapes in colour, and how many of them are kept
+    putShorts(out, [1, SHAPES_KEPT, SHAPES_KEPT]);
 
     startAbility(out, CAN_INPUT, 84);
     putShorts(out, [INPUT_SCANCODES | INPUT_EXTENDED_MOUSE | INPUT_UNICODE | INPUT_FAST_2, 0]);

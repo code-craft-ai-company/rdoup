@@ -6,6 +6,7 @@
 # arrived; otherwise it reports that it must wait. A rectangle of plain pixels is handled a row at a time, so a full
 # screen of them never has to be held twice.
 
+from base.cursor import (Cursor, CursorPicture);
 from base.framebuffer import (Framebuffer, Area, rgb);
 from base.inflate import (Inflater);
 from base.queue import (ByteQueue);
@@ -27,6 +28,7 @@ const RAW: int = 0;
 const COPY: int = 1;
 const ZRLE: int = 16;
 const CURSOR: int = -239;
+const LARGEST_CURSOR: int = 1024;
 const DESKTOP_SIZE: int = -223;
 
 const RECT_HEADER: int = 12;
@@ -67,6 +69,8 @@ pub class VncSession implements RemoteSession {
     var rectangles: int = 0;
     var raw: Area = Area(x = 0, y = 0, w = 0, h = 0);
     var buttons: int = 0;
+    ## The pointer's new shape, until the program takes it.
+    var cursor: Option[Cursor] = None;
     ## Text copied on the server that the program has not taken yet, in UTF-8.
     var copied: Option[list[int]] = None;
 
@@ -467,6 +471,9 @@ pub class VncSession implements RemoteSession {
             return Some(4);
         }
         if (encoding == CURSOR) {
+            if (area.w > LARGEST_CURSOR or area.h > LARGEST_CURSOR) {
+                throw ProtocolError("the server sent a pointer that is too large");
+            }
             return Some(area.w * area.h * 4 + (area.w + 7) / 8 * area.h);
         }
         if (encoding == ZRLE) {
@@ -496,6 +503,8 @@ pub class VncSession implements RemoteSession {
                 let limit = area.w * area.h * 4 + (area.w / 64 + 1) * (area.h / 64 + 1) * 400;
                 let data = this.zlib.inflate(payload.slice(4, payload.len()), limit);
                 drawZrle(data, edits: this.frame, area);
+            } else if (encoding == CURSOR) {
+                this.cursor = Some(Cursor.Picture(picture = readCursor(payload, area)));
             } else if (encoding == DESKTOP_SIZE) {
                 this.frame.resize(area.w, area.h);
             }
@@ -597,9 +606,31 @@ pub class VncSession implements RemoteSession {
         this.send(w);
     }
 
+    pub modifier func takeCursor(): Option[Cursor] {
+        let cursor = this.cursor;
+        this.cursor = None;
+        return cursor;
+    }
+
     pub modifier func takeText(): Option[list[int]] {
         let text = this.copied;
         this.copied = None;
         return text;
     }
+}
+
+## A pointer's shape: its pixels, 4 bytes each with blue first, and a mask with a bit for each pixel that is drawn. The
+## rectangle's place is the pixel that points.
+func readCursor(payload: list[int], area: Area): CursorPicture {
+    let stride = (area.w + 7) // 8;
+    let mask = area.w * area.h * 4;
+    var pixels: list[int] = [];
+    for (y in 0..area.h) {
+        for (x in 0..area.w) {
+            let at = (y * area.w + x) * 4;
+            let drawn = (payload[mask + y * stride + x // 8] >> (7 - x % 8)) & 1;
+            pixels.push(if (drawn == 1) { rgb(payload[at + 2], payload[at + 1], payload[at]) } else { 0 });
+        }
+    }
+    return CursorPicture(width = area.w, height = area.h, hotX = area.x, hotY = area.y, pixels = pixels);
 }
