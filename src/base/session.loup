@@ -55,4 +55,8 @@ pub interface RemoteSession {
     ## The wheel turned at (`x`, `y`): a positive count of notches is up, away from the user.
     func wheel(x: int, y: int, notches: int): void;
     func key(key: Key, down: bool): void;
+    ## Text was copied on this computer: UTF-8, with a line feed at the end of each line.
+    func offerText(text: list[int]): void;
+    ## Text copied on the remote computer since the last call, in the same form.
+    func takeText(): Option[list[int]];
 }

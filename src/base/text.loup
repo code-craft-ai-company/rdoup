@@ -1,0 +1,134 @@
+@mode(host.dual)
+
+# base.text: text in the encodings that protocols and systems use, as lists of bytes.
+#
+# RDOUP's own form is UTF-8. A *code point* is a character's number in Unicode.
+
+const REPLACEMENT: int = 0xfffd;
+const LINE_FEED: int = 10;
+const CARRIAGE_RETURN: int = 13;
+
+## The code points of UTF-8 bytes. Bytes that are not UTF-8 are skipped.
+pub func codePoints(data: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < data.len()) {
+        let first = data[i];
+        var more = 0;
+        var value = first;
+        if (first >= 0xf0) {
+            more = 3;
+            value = first & 7;
+        } else if (first >= 0xe0) {
+            more = 2;
+            value = first & 15;
+        } else if (first >= 0xc0) {
+            more = 1;
+            value = first & 31;
+        }
+        i = i + 1;
+        while (more > 0 and i < data.len() and (data[i] & 0xc0) == 0x80) {
+            value = value * 64 + (data[i] & 63);
+            more = more - 1;
+            i = i + 1;
+        }
+        if (more == 0 and (value < 0x80 or first >= 0xc0)) {
+            out.push(value);
+        }
+    }
+    return out;
+}
+
+## Code points as UTF-8 bytes.
+pub func toUtf8(points: list[int]): list[int] {
+    var out: list[int] = [];
+    for (point in points) {
+        if (point < 0x80) {
+            out.push(point);
+        } else if (point < 0x800) {
+            out.push(0xc0 | (point >> 6));
+            out.push(0x80 | (point & 63));
+        } else if (point < 0x10000) {
+            out.push(0xe0 | (point >> 12));
+            out.push(0x80 | ((point >> 6) & 63));
+            out.push(0x80 | (point & 63));
+        } else {
+            out.push(0xf0 | (point >> 18));
+            out.push(0x80 | ((point >> 12) & 63));
+            out.push(0x80 | ((point >> 6) & 63));
+            out.push(0x80 | (point & 63));
+        }
+    }
+    return out;
+}
+
+## Code points as Windows writes them: UTF-16, each unit's low byte first.
+pub func toUtf16(points: list[int]): list[int] {
+    var out: list[int] = [];
+    for (point in points) {
+        if (point < 0x10000) {
+            out.push(point & 255);
+            out.push(point >> 8);
+        } else {
+            # two units, with ten bits of the number in each
+            let high = 0xd800 + ((point - 0x10000) >> 10);
+            let low = 0xdc00 + ((point - 0x10000) & 1023);
+            out.push(high & 255);
+            out.push(high >> 8);
+            out.push(low & 255);
+            out.push(low >> 8);
+        }
+    }
+    return out;
+}
+
+## The code points of UTF-16 bytes, up to a zero if there is one.
+pub func fromUtf16(data: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i + 1 < data.len()) {
+        var point = data[i] | (data[i + 1] << 8);
+        i = i + 2;
+        if (point == 0) {
+            break;
+        }
+        if (point >= 0xd800 and point < 0xe000) {
+            let low = if (i + 1 < data.len()) { data[i] | (data[i + 1] << 8) } else { 0 };
+            if (point < 0xdc00 and low >= 0xdc00 and low < 0xe000) {
+                point = 0x10000 + ((point - 0xd800) << 10) + (low - 0xdc00);
+                i = i + 2;
+            } else {
+                point = REPLACEMENT;
+            }
+        }
+        out.push(point);
+    }
+    return out;
+}
+
+## Text with the line ends of Windows, which has a carriage return before each line feed. It works on code points and on
+## UTF-8 alike.
+pub func withReturns(points: list[int]): list[int] {
+    var out: list[int] = [];
+    var last = 0;
+    for (point in points) {
+        if (point == LINE_FEED and last != CARRIAGE_RETURN) {
+            out.push(CARRIAGE_RETURN);
+        }
+        out.push(point);
+        last = point;
+    }
+    return out;
+}
+
+## Text with the line ends of the other systems: a line feed alone.
+pub func withoutReturns(points: list[int]): list[int] {
+    var out: list[int] = [];
+    for (i in 0..points.len()) {
+        let ends = i + 1 < points.len() and points[i + 1] == LINE_FEED;
+        if (points[i] != CARRIAGE_RETURN or not ends) {
+            out.push(points[i]);
+        }
+    }
+    return out;
+}

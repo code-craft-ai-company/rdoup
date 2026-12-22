@@ -181,6 +181,26 @@ func test_input_messages(): void {
     }
 }
 
+func test_clipboard_text(): void {
+    let s = opened();
+    safe {
+        s.offerText(utf8("é\n€"));
+        expectEq(toHex(s.takeOutput()), "0600000000000003e90a3f", "Latin-1, with a question mark for the euro sign");
+        exchange(edits: s, "03000000 00000002 e9");
+        expect(s.takeText().is_none(), "not whole yet");
+        exchange(edits: s, "41");
+        match s.takeText() {
+            Some(text) => {
+                expectEq(toHex(text), toHex(utf8("éA")), "UTF-8 for the program");
+            },
+            None => {
+                expect(false, "the text is there");
+            },
+        }
+        expect(s.takeText().is_none(), "only once");
+    }
+}
+
 func test_keysyms(): void {
     expectEq(keysymOf(Key(code = 13)), 0xff0d, "Enter");
     expectEq(keysymOf(Key(code = 256)), 0xff51, "Left");

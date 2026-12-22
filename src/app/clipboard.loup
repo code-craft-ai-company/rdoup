@@ -1,0 +1,116 @@
+@mode(host.native)
+
+# app.clipboard: this computer's clipboard and the remote one, kept the same while the remote screen is shown.
+#
+# Loup UI holds what the program copied (its *tip*) and answers for it while the form is shown. While the remote screen
+# is shown Loup UI sees no events, so the questions that arrive then are noted here, and answered from the tip between
+# two turns of the window's loop.
+
+from core.sensitivity import (OPEN);
+from loup.ui.error import (UiError);
+from loup.ui.mem import (TextByteSource);
+from loup.ui.clipboard.payload import (CLIP_KIND_TEXT);
+from loup.ui.clipboard.tip import (clipAddBytes, clipBegin, clipCommit);
+from loup.ui.core.cliptip import (clipTipLost, clipTipRender);
+from loup.ui.core.ui import (Ui);
+from base.session import (RemoteSession);
+from base.text import (withoutReturns);
+
+const NO_REQUEST: int = -1;
+const NO_OBJECT: int = -1;
+const NO_SCHEMA: int = -1;
+
+## A question from the system: the text that was copied here, for another program.
+struct Question {
+    request: int;
+    kind: int;
+}
+
+pub class LocalClipboard {
+    ## Whether to look at the system's clipboard at the next `exchange`.
+    var looking: bool = false;
+    ## The look that is not answered yet.
+    var request: int = NO_REQUEST;
+    var questions: list[Question] = [];
+    ## Another program copied something.
+    var taken: bool = false;
+    ## What both sides have.
+    var common: list[int] = [];
+
+    new() {}
+
+    pub modifier func look(): void {
+        this.looking = true;
+    }
+
+    ## The system's answer to a look.
+    pub modifier func arrived(session: RemoteSession, request: int, bytes: list[int]): void {
+        if (request != this.request) {
+            return;
+        }
+        this.request = NO_REQUEST;
+        let text = withoutReturns(bytes);
+        if (text.len() > 0 and text != this.common) {
+            this.common = text;
+            session.offerText(text);
+        }
+    }
+
+    pub modifier func asked(request: int, kind: int): void {
+        this.questions.push(Question(request = request, kind = kind));
+    }
+
+    pub modifier func lost(): void {
+        this.taken = true;
+    }
+
+    ## Between two turns of the loop: answers the system, and passes on what was copied.
+    pub safe modifier func exchange(edits ui: Ui, session: RemoteSession): Result[void, UiError] {
+        match ui.core.ports.clipboard {
+            None => {
+                return Ok(());
+            },
+            Some(port) => {
+                let answer = port.provideBack;
+                for (question in this.questions) {
+                    let text = clipTipRender(edits: ui.core.stores.clip, question.kind);
+                    answer(ui.core.ports.ctx, question.request, question.kind, ui.core.elements.texts, text);
+                }
+                this.questions = [];
+                if (this.taken) {
+                    this.taken = false;
+                    clipTipLost(edits: ui.core.stores.clip, edits: ui.core.elements.texts)?;
+                }
+                if (this.looking) {
+                    this.looking = false;
+                    # asked even when the tip thinks its text is the system's: a Wayland compositor may have ignored it
+                    let ask = port.request;
+                    this.request = ask(ui.core.ports.ctx, CLIP_KIND_TEXT)?;
+                }
+            },
+        }
+        match session.takeText() {
+            Some(text) => {
+                this.common = text;
+                match this.copy(edits: ui, text) {
+                    Ok(_) => {},
+                    # too long for Loup UI's store, which then keeps what it had
+                    Err(problem) => {},
+                }
+            },
+            None => {},
+        }
+        return Ok(());
+    }
+
+    ## Puts text on the system's clipboard.
+    safe func copy(edits ui: Ui, text: list[int]): Result[void, UiError] {
+        let source = TextByteSource(length = text.len(), byteAt = func(i: int): int {
+            return text[i];
+        });
+        clipBegin(edits: ui.core.stores.clip, edits: ui.core.elements.texts, 1, OPEN, NO_OBJECT, NO_SCHEMA)?;
+        clipAddBytes(edits: ui.core.stores.clip, edits: ui.core.elements.texts, CLIP_KIND_TEXT, source)?;
+        clipCommit(edits: ui.core.stores.clip, edits: ui.core.elements.texts, ui.core.ports, ui.core.frame)?;
+        return Ok(());
+    }
+}

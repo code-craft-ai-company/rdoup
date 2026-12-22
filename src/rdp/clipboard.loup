@@ -1,0 +1,208 @@
+@mode(host.dual)
+
+# rdp.clipboard: text copied on one side and pasted on the other (MS-RDPECLIP).
+#
+# The clipboard has a channel of its own beside the screen's. Copying sends only a list of the formats on offer; the
+# data follows when the other side asks. RDOUP asks at once, because the local system may want it at any time.
+#
+# A channel's messages may be cut in pieces, each with the size of the whole and two flags for the first and the last.
+
+from base.queue import (ByteQueue);
+from base.text import (codePoints, fromUtf16, toUtf16, toUtf8, withReturns, withoutReturns);
+from base.wire import (ProtocolError, Reader, Writer);
+
+const FIRST_PIECE: int = 1;
+const LAST_PIECE: int = 2;
+const SHOW_PROTOCOL: int = 0x10;
+const PIECE_SIZE: int = 1600;
+
+const MONITOR_READY: int = 1;
+const FORMAT_LIST: int = 2;
+const FORMAT_LIST_ANSWER: int = 3;
+const DATA_REQUEST: int = 4;
+const DATA_ANSWER: int = 5;
+const CAPABILITIES: int = 7;
+
+const OK: int = 1;
+const FAILED: int = 2;
+
+const LONG_NAMES: int = 2;
+## The Windows clipboard format of text in UTF-16.
+const UNICODE_TEXT: int = 13;
+## More than this is not passed on, in bytes.
+pub const LARGEST_TEXT: int = 4000000;
+
+pub class ClipboardChannel {
+    ## The pieces so far of a message.
+    let input: ByteQueue;
+    var output: list[list[int]] = [];
+    var ready: bool = false;
+    ## Whether the server puts whole names in its lists of formats, or 32 bytes of each.
+    var longNames: bool = false;
+    ## The local text, in UTF-8.
+    var local: Option[list[int]] = None;
+    ## Text from the server that the program has not taken yet.
+    var remote: Option[list[int]] = None;
+
+    new() {
+        this.input = ByteQueue();
+    }
+
+    ## The pieces to send on the channel.
+    pub modifier func takeOutput(): list[list[int]] {
+        let out = this.output;
+        this.output = [];
+        return out;
+    }
+
+    ## Text copied on the server since the last call.
+    pub modifier func takeText(): Option[list[int]] {
+        let text = this.remote;
+        this.remote = None;
+        return text;
+    }
+
+    ## Something was copied on this side.
+    pub modifier func offerText(text: list[int]): void {
+        this.local = Some(text);
+        if (this.ready) {
+            this.sendFormats();
+        }
+    }
+
+    ## Takes a piece of a message.
+    pub modifier func receive(piece: list[int]): void {
+        let reader = Reader(piece);
+        var flags = 0;
+        safe {
+            if (reader.u32le() > LARGEST_TEXT) {
+                throw ProtocolError("the server sent too much for the clipboard");
+            }
+            flags = reader.u32le();
+            if ((flags & FIRST_PIECE) != 0) {
+                this.input.takeAll();
+            }
+            this.input.put(reader.rest());
+            if (this.input.available() > LARGEST_TEXT) {
+                throw ProtocolError("the server sent too much for the clipboard");
+            }
+        }
+        if ((flags & LAST_PIECE) != 0) {
+            var message: list[int] = [];
+            safe {
+                message = this.input.takeAll();
+            }
+            this.readMessage(message);
+        }
+    }
+
+    modifier func readMessage(message: list[int]): void {
+        let reader = Reader(message);
+        safe {
+            let kind = reader.u16le();
+            let flags = reader.u16le();
+            let content = reader.take(reader.u32le());
+            if (kind == CAPABILITIES) {
+                this.readCapabilities(content);
+            } else if (kind == MONITOR_READY) {
+                this.ready = true;
+                this.sendCapabilities();
+                this.sendFormats();
+            } else if (kind == FORMAT_LIST) {
+                this.send(FORMAT_LIST_ANSWER, OK, []);
+                if (this.offersText(content)) {
+                    this.send(DATA_REQUEST, 0, [UNICODE_TEXT, 0, 0, 0]);
+                }
+            } else if (kind == DATA_REQUEST) {
+                this.answerRequest(Reader(content).u32le());
+            } else if (kind == DATA_ANSWER and (flags & OK) != 0) {
+                this.remote = Some(toUtf8(withoutReturns(fromUtf16(content))));
+            }
+        }
+    }
+
+    safe modifier func readCapabilities(content: list[int]): void {
+        let reader = Reader(content);
+        # one set, the general one: its type, its length and a version come first
+        reader.skip(12);
+        this.longNames = (reader.u32le() & LONG_NAMES) != 0;
+    }
+
+    modifier func sendCapabilities(): void {
+        this.send(CAPABILITIES, 0, [1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, LONG_NAMES, 0, 0, 0]);
+    }
+
+    ## Tells the server what this side has: text, or nothing.
+    modifier func sendFormats(): void {
+        let has = match this.local {
+            Some(text) => true,
+            None => false,
+        };
+        var content: list[int] = [];
+        if (has) {
+            # the format's number and an empty name
+            content = [UNICODE_TEXT, 0, 0, 0, 0, 0];
+            while (not this.longNames and content.len() < 36) {
+                content.push(0);
+            }
+        }
+        this.send(FORMAT_LIST, 0, content);
+    }
+
+    ## Whether a list of formats has text in it.
+    func offersText(content: list[int]): bool {
+        let reader = Reader(content);
+        safe {
+            while (reader.remaining() >= 6) {
+                if (reader.u32le() == UNICODE_TEXT) {
+                    return true;
+                }
+                if (this.longNames) {
+                    while (reader.remaining() >= 2 and reader.u16le() != 0) {}
+                } else {
+                    reader.skip(32);
+                }
+            }
+        }
+        return false;
+    }
+
+    modifier func answerRequest(format: int): void {
+        match this.local {
+            Some(text) => {
+                if (format == UNICODE_TEXT) {
+                    this.send(DATA_ANSWER, OK, toUtf16(withReturns(codePoints(text))) + [0, 0]);
+                    return;
+                }
+            },
+            None => {},
+        }
+        this.send(DATA_ANSWER, FAILED, []);
+    }
+
+    ## Queues a message, cut in pieces.
+    modifier func send(kind: int, flags: int, content: list[int]): void {
+        let message = Writer();
+        safe {
+            message.u16le(kind);
+            message.u16le(flags);
+            message.u32le(content.len());
+            message.put(content);
+        }
+        let data = message.bytes();
+        var at = 0;
+        while (at < data.len()) {
+            let end = if (at + PIECE_SIZE < data.len()) { at + PIECE_SIZE } else { data.len() };
+            let first = if (at == 0) { FIRST_PIECE } else { 0 };
+            let last = if (end == data.len()) { LAST_PIECE } else { 0 };
+            let piece = Writer();
+            safe {
+                piece.u32le(data.len());
+                piece.u32le(first | last | SHOW_PROTOCOL);
+                piece.put(data.slice(at, end));
+            }
+            this.output.push(piece.bytes());
+            at = end;
+        }
+    }
+}

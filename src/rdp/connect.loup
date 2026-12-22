@@ -18,6 +18,7 @@ pub const PROTOCOL_HYBRID: int = 2;
 const FIRST_USER: int = 1001;
 const CORE_DATA: int = 0xc001;
 const SECURITY_DATA: int = 0xc002;
+const NETWORK_DATA: int = 0xc003;
 const SERVER_NETWORK: int = 0x0c03;
 const RDP_10: int = 0x00080005;
 const US_KEYBOARD: int = 0x0409;
@@ -141,10 +142,17 @@ safe func skipPerLength(source: Reader): void {
     }
 }
 
+## Asks for one channel besides the screen's: the clipboard's, by its fixed name. The last number holds its options: set it
+## up, encrypt it, and give each piece the flag of the clipboard's own protocol.
+func networkData(): list[int] {
+    return block(NETWORK_DATA, [1, 0, 0, 0] + utf8("cliprdr") + [0, 0x00, 0x00, 0x20, 0xc0]);
+}
+
 ## The settings, wrapped in GCC's conference request and MCS's first message.
 pub func settingsRequest(width: int, height: int, protocol: int): list[int] {
     # no encryption of Remote Desktop's own: TLS does it
-    let settings = coreData(width, height, protocol) + block(SECURITY_DATA, [0, 0, 0, 0, 0, 0, 0, 0]);
+    let settings = coreData(width, height, protocol) + block(SECURITY_DATA, [0, 0, 0, 0, 0, 0, 0, 0])
+        + networkData();
     let request = [0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xc0, 0x00] + utf8("Duca") + perLength(settings.len()) + settings;
     # an object identifier: GCC, version 1
     let conference = [0x00, 0x05, 0x00, 0x14, 0x7c, 0x00, 0x01] + perLength(request.len()) + request;
@@ -153,8 +161,9 @@ pub func settingsRequest(width: int, height: int, protocol: int): list[int] {
     return wrapped([0x7f, 0x65], content);
 }
 
-## The number of the channel for the screen and the input, from the server's settings.
-pub func readSettings(content: list[int]): int {
+## The numbers of the channels, from the server's settings: the one for the screen and the input, then the clipboard's if
+## the server has one.
+pub func readSettings(content: list[int]): list[int] {
     if (content.len() < 4 or content[0] != 0x7f or content[1] != 0x66) {
         throw ProtocolError("the server's settings are not in the right form");
     }
@@ -168,7 +177,7 @@ pub func readSettings(content: list[int]): int {
     let bounds = find(answer, called.next);
     let conference = find(answer, bounds.next).content;
     let input = Reader(conference);
-    var channel = 1003;
+    var channels: list[int] = [];
     safe {
         # GCC's object identifier and a length; the conference's details, up to the key "McDn", and a length
         input.skip(7);
@@ -180,11 +189,20 @@ pub func readSettings(content: list[int]): int {
             let size = input.u16le() - 4;
             let part = Reader(input.take(if (size > 0) { size } else { 0 }));
             if (kind == SERVER_NETWORK) {
-                channel = part.u16le();
+                channels.push(part.u16le());
+                for (i in 0..part.u16le()) {
+                    let channel = part.u16le();
+                    if (channel != 0) {
+                        channels.push(channel);
+                    }
+                }
             }
         }
     }
-    return channel;
+    if (channels.len() == 0) {
+        throw ProtocolError("the server named no channel for the screen");
+    }
+    return channels;
 }
 
 ## MCS's small messages.
@@ -220,10 +238,17 @@ pub func sendTo(user: int, channel: int, data: list[int]): list[int] {
     return head + perLength(data.len()) + data;
 }
 
-## The data the server sent on a channel; `None` when it says goodbye.
-pub func readSent(content: list[int]): Option[list[int]] {
+## Data that the server sent on a channel.
+pub struct Sent {
+    pub channel: int;
+    pub data: list[int];
+}
+
+## Reads what the server sent; `None` when it says goodbye.
+pub func readSent(content: list[int]): Option[Sent] {
     let input = Reader(content);
-    var out: list[int] = [];
+    var channel = 0;
+    var data: list[int] = [];
     safe {
         let kind = input.u8() >> 2;
         if (kind == 8) {
@@ -232,9 +257,12 @@ pub func readSent(content: list[int]): Option[list[int]] {
         if (kind != 26) {
             throw ProtocolError(i"the server sent a message of an unknown kind ({$ kind $})");
         }
-        input.skip(5);
+        # who sent it, the channel, and its priority
+        input.skip(2);
+        channel = input.u16be();
+        input.skip(1);
         skipPerLength(input);
-        out = input.rest();
+        data = input.rest();
     }
-    return Some(out);
+    return Some(Sent(channel = channel, data = data));
 }

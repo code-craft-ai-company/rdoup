@@ -15,6 +15,7 @@ from base.queue import (ByteQueue);
 from base.session import (Key, Login, Phase, RemoteSession, LEFT_BUTTON, MIDDLE_BUTTON, RIGHT_BUTTON);
 from base.wire import (ProtocolError, Reader, Writer, toHex);
 from loup.crypto.hash.sha256 import (sha256);
+from rdp.clipboard import (ClipboardChannel);
 from rdp.connect import (PROTOCOL_HYBRID, attachUser, checkJoined, connectionRequest, dataFrame, erectDomain, joinChannel,
     readAttached, readConfirm, readSent, readSettings, sendTo, settingsRequest);
 from rdp.credssp import (CredSsp);
@@ -31,6 +32,7 @@ from tls.client import (TlsClient, TlsState);
 ## The keys that this class treats apart (Loup UI's codes).
 const KEY_SHIFT: int = 266;
 
+const NO_CHANNEL: int = -1;
 const UPDATE_BITMAP: int = 1;
 const COMPRESSED: int = 0x0001;
 const NO_HEADER: int = 0x0400;
@@ -62,6 +64,7 @@ enum Stage {
     Attach,
     JoinUser,
     JoinScreen,
+    JoinClipboard,
     Licence,
     ## Waiting for the server to offer its desktop.
     Share,
@@ -88,9 +91,11 @@ pub class RdpSession implements RemoteSession {
     var protocol: int = 0;
     var user: int = 0;
     var channel: int = 0;
+    var clipboardChannel: int = NO_CHANNEL;
+    let clipboard: ClipboardChannel;
     var offer: Offer = Offer(shareId = 0, width = 0, height = 0, unicode = false, fastInput = false);
     ## The parts so far of an update that came in several.
-    var parts: list[int] = [];
+    let parts: ByteQueue;
     ## Why the server said it would hang up.
     var farewell: string = "";
     var buttons: int = 0;
@@ -106,6 +111,8 @@ pub class RdpSession implements RemoteSession {
         this.height = if (height < 480) { 480 } else if (height > 8192) { 8192 } else { height };
         this.picture = Framebuffer();
         this.input = ByteQueue();
+        this.parts = ByteQueue();
+        this.clipboard = ClipboardChannel();
         this.output = connectionRequest("");
     }
 
@@ -266,7 +273,9 @@ pub class RdpSession implements RemoteSession {
         let message = content.slice(3, content.len());
         match this.stage {
             Stage.Settings => {
-                this.channel = readSettings(message);
+                let channels = readSettings(message);
+                this.channel = channels[0];
+                this.clipboardChannel = if (channels.len() > 1) { channels[1] } else { NO_CHANNEL };
                 this.send(dataFrame(erectDomain()));
                 this.send(dataFrame(attachUser()));
                 this.stage = Stage.Attach;
@@ -283,20 +292,46 @@ pub class RdpSession implements RemoteSession {
             },
             Stage.JoinScreen => {
                 checkJoined(message);
-                this.sendShared(clientInfo(this.login));
-                this.stage = Stage.Licence;
-                this.current = Phase.Opening(step = "Starting the session");
+                if (this.clipboardChannel != NO_CHANNEL) {
+                    this.send(dataFrame(joinChannel(this.user, this.clipboardChannel)));
+                    this.stage = Stage.JoinClipboard;
+                } else {
+                    this.startSession();
+                }
+            },
+            Stage.JoinClipboard => {
+                checkJoined(message);
+                this.startSession();
             },
             _ => {
                 match readSent(message) {
-                    Some(data) => {
-                        this.readChannel(data);
+                    Some(sent) => {
+                        if (sent.channel == this.channel) {
+                            this.readChannel(sent.data);
+                        } else if (sent.channel == this.clipboardChannel) {
+                            this.clipboard.receive(sent.data);
+                            this.sendClipboard();
+                        }
                     },
                     None => {
                         throw ProtocolError("the server ended the session");
                     },
                 }
             },
+        }
+    }
+
+    ## Sends the user's details, which start the Windows session.
+    safe modifier func startSession(): void {
+        this.sendShared(clientInfo(this.login));
+        this.stage = Stage.Licence;
+        this.current = Phase.Opening(step = "Starting the session");
+    }
+
+    ## Sends what the clipboard has to say.
+    safe modifier func sendClipboard(): void {
+        for (piece in this.clipboard.takeOutput()) {
+            this.send(dataFrame(sendTo(this.user, this.clipboardChannel, piece)));
         }
     }
 
@@ -475,15 +510,14 @@ pub class RdpSession implements RemoteSession {
             # 0 a whole update, 1 the last part, 2 the first, 3 one between
             let place = (head >> 4) & 3;
             if (place == 0 or place == 2) {
-                this.parts = [];
+                this.parts.takeAll();
             }
-            if (this.parts.len() + data.len() > LARGEST_UPDATE) {
+            if (this.parts.available() + data.len() > LARGEST_UPDATE) {
                 throw ProtocolError("the server sent an update that is too large");
             }
-            this.parts = this.parts + data;
+            this.parts.put(data);
             if (place == 0 or place == 1) {
-                let whole = this.parts;
-                this.parts = [];
+                let whole = this.parts.takeAll();
                 if (kind == UPDATE_BITMAP) {
                     this.readUpdate(whole);
                 }
@@ -595,6 +629,23 @@ pub class RdpSession implements RemoteSession {
                 this.sendMouse(MOUSE_WHEEL | turn, x, y);
             }
         }
+    }
+
+    pub modifier func offerText(text: list[int]): void {
+        safe {
+            this.clipboard.offerText(text);
+            if (this.isActive()) {
+                this.sendClipboard();
+            }
+        }
+    }
+
+    pub modifier func takeText(): Option[list[int]] {
+        var text: Option[list[int]] = None;
+        safe {
+            text = this.clipboard.takeText();
+        }
+        return text;
     }
 
     pub modifier func key(key: Key, down: bool): void {

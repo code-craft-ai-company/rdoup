@@ -10,6 +10,7 @@ from base.framebuffer import (Framebuffer, Area, rgb);
 from base.inflate import (Inflater);
 from base.queue import (ByteQueue);
 from base.session import (RemoteSession, Phase, Login, Key, LEFT_BUTTON, RIGHT_BUTTON, MIDDLE_BUTTON);
+from base.text import (codePoints, toUtf8);
 from base.wire import (Reader, Writer, ProtocolError, utf8, printable);
 from vnc.auth import (vncResponse, readAppleOffer, appleResponse);
 from vnc.keysym import (keysymOf);
@@ -18,6 +19,7 @@ from vnc.zrle import (drawZrle);
 # security types
 const SECURITY_NONE: int = 1;
 const SECURITY_VNC: int = 2;
+const QUESTION_MARK: int = 63;
 const SECURITY_APPLE: int = 30;
 
 # encodings; the negative ones are not pictures but news from the server
@@ -29,7 +31,7 @@ const DESKTOP_SIZE: int = -223;
 
 const RECT_HEADER: int = 12;
 ## The most text a server may send as a reason, a name or a clipboard.
-const MAX_TEXT: int = 1048576;
+const MAX_TEXT: int = 16777216;
 const MAX_COMPRESSED: int = 268435456;
 
 ## What the session is waiting for.
@@ -65,6 +67,8 @@ pub class VncSession implements RemoteSession {
     var rectangles: int = 0;
     var raw: Area = Area(x = 0, y = 0, w = 0, h = 0);
     var buttons: int = 0;
+    ## Text copied on the server that the program has not taken yet, in UTF-8.
+    var copied: Option[list[int]] = None;
 
     ## `random` makes n random bytes; a test passes its own.
     new(login: Login, random: fn(int): list[int]) {
@@ -284,7 +288,7 @@ pub class VncSession implements RemoteSession {
         }
         var reason = "";
         safe {
-            reason = this.takeText();
+            reason = printable(this.takeCounted());
         }
         throw ProtocolError(i"the server refused: {$ reason $}");
     }
@@ -301,13 +305,13 @@ pub class VncSession implements RemoteSession {
         return this.input.has(at + 4 + size);
     }
 
-    modifier func takeText(): string {
+    modifier func takeCounted(): list[int] {
         var bytes: list[int] = [];
         safe {
             let size = Reader(this.input.take(4)).u32be();
             bytes = this.input.take(size);
         }
-        return printable(bytes);
+        return bytes;
     }
 
     ## ClientInit: 1 asks to share the desktop with whoever is connected already.
@@ -325,7 +329,7 @@ pub class VncSession implements RemoteSession {
             let w = r.u16be();
             this.frame.resize(w, r.u16be());
         }
-        this.name = this.takeText();
+        this.name = printable(this.takeCounted());
         this.sendFormat();
         this.requestUpdate(false);
         this.state = Phase.Running;
@@ -383,7 +387,7 @@ pub class VncSession implements RemoteSession {
             return true;
         }
         if (kind == 3) {
-            return this.skipClipboard();
+            return this.readClipboard();
         }
         throw ProtocolError(i"the server sent the unknown message {$ kind $}");
     }
@@ -415,14 +419,15 @@ pub class VncSession implements RemoteSession {
         return true;
     }
 
-    modifier func skipClipboard(): bool {
+    modifier func readClipboard(): bool {
         if (not this.hasText(4)) {
             return false;
         }
         safe {
             this.input.take(4);
         }
-        this.takeText();
+        # Latin-1: a byte is a code point
+        this.copied = Some(toUtf8(this.takeCounted()));
         return true;
     }
 
@@ -572,5 +577,29 @@ pub class VncSession implements RemoteSession {
             w.u32be(symbol);
         }
         this.send(w);
+    }
+
+    ## RFB's text is Latin-1. A character it does not have becomes a question mark.
+    pub modifier func offerText(text: list[int]): void {
+        if (not this.isRunning() or text.len() > MAX_TEXT) {
+            return;
+        }
+        let points = codePoints(text);
+        let w = Writer();
+        safe {
+            w.u8(6);
+            w.zeros(3);
+            w.u32be(points.len());
+            for (point in points) {
+                w.u8(if (point < 256) { point } else { QUESTION_MARK });
+            }
+        }
+        this.send(w);
+    }
+
+    pub modifier func takeText(): Option[list[int]] {
+        let text = this.copied;
+        this.copied = None;
+        return text;
     }
 }

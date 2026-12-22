@@ -6,11 +6,12 @@ from io.fs import (exists, removeDir);
 from debug.assert import (expect, expectEq);
 from loup.ui.backend.contract import (KEY_ENTER, KEY_CTRL, KEY_SHIFT, KEY_UNIDENTIFIED, MOD_CTRL, MOD_SHIFT);
 from app.address import (parseAddress, Protocol);
-from app.keys import (Keyboard, codePoints);
+from app.keys import (Keyboard);
 from app.trust import (KnownComputers, Standing);
 from app.viewport import (fit, toRemote, toWindow, windowRow);
 from base.framebuffer import (Area, Framebuffer, rgb, BLACK);
 from base.session import (Key, Phase, RemoteSession);
+from base.text import (codePoints);
 from base.wire import (utf8);
 
 func read(typed: string): string {
@@ -122,6 +123,12 @@ class KeyLog implements RemoteSession {
     pub modifier func key(key: Key, down: bool): void {
         let sign = if (down) { "+" } else { "-" };
         this.log = this.log + i"{$ sign $}{$ key.code $}/{$ key.glyph $} ";
+    }
+
+    pub modifier func offerText(text: list[int]): void {}
+
+    pub modifier func takeText(): Option[list[int]] {
+        return None;
     }
 }
 

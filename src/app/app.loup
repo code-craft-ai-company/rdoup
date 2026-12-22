@@ -23,6 +23,7 @@ from loup.ui.core.windows import (windowRepaint, windowResize, windowScale, wind
 from loup.ui.paint.tile import (Tile);
 from system.time import (sleepNs);
 from app.address import (parseAddress);
+from app.clipboard import (LocalClipboard);
 from app.connection import (Connection);
 from app.form import (Form, FormState, Wish, buildForm, fieldText);
 from app.keys import (Keyboard);
@@ -75,6 +76,7 @@ pub class App {
     var shown: string = "";
     var settling: int = SETTLING_TURNS;
     var quiet: int = 0;
+    let clipboard: LocalClipboard;
     let keyboard: Keyboard;
     var buttons: int = 0;
     ## The wheel's movement that does not make a whole notch yet.
@@ -89,6 +91,7 @@ pub class App {
         this.known = KnownComputers(host.folder);
         this.size = Size.zero();
         this.keyboard = Keyboard();
+        this.clipboard = LocalClipboard();
         this.view = fit(1, 1, 1, 1);
     }
 
@@ -187,6 +190,19 @@ pub class App {
             InputEvent.ScaleChanged(scale) => {
                 this.scale = scale;
                 this.viewFor = -1;
+            },
+            InputEvent.FocusIn => {
+                # something may have been copied in another window
+                this.clipboard.look();
+            },
+            InputEvent.ClipboardData(request, kind, source, schema) => {
+                this.clipboard.arrived(session, request, bytesOf(source));
+            },
+            InputEvent.ClipboardRender(request, kind) => {
+                this.clipboard.asked(request, kind);
+            },
+            InputEvent.ClipboardLost => {
+                this.clipboard.lost();
             },
             InputEvent.FocusOut => {
                 this.keyboard.releaseAll(session);
@@ -319,8 +335,12 @@ pub class App {
                             this.leave(edits: ui, "Disconnected.")?;
                         } else if (not this.remote) {
                             this.remote = true;
+                            this.clipboard.look();
                             this.size = windowSize(ui.core.windows, 0);
                             this.scale = windowScale(ui.core.windows, 0);
+                        }
+                        if (this.remote) {
+                            this.clipboard.exchange(edits: ui, connection.session)?;
                         }
                     },
                     Phase.Closed(reason) => {

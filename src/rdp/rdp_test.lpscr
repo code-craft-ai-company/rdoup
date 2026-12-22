@@ -3,7 +3,8 @@
 # Remote Desktop's parts against the worked examples of Microsoft's specifications.
 
 from debug.assert import (expect, expectEq, expectThrows);
-from base.wire import (toHex, fromHex);
+from base.wire import (toHex, fromHex, utf8);
+from rdp.clipboard import (ClipboardChannel);
 from rdp.der import (element, field, fieldOf, find, integer, numberOf);
 from rdp.ntlm import (passwordKey, proveV2, utf16);
 from rdp.planar import (unpackPlanar);
@@ -56,6 +57,57 @@ func repeated(byte: int, count: int): list[int] {
 
 func test_utf16(): void {
     expectEq(toHex(utf16("aé€😀")), "6100e900ac203dd800de", "one unit and two");
+}
+
+## Gives a channel a message in one piece.
+safe func give(edits channel: ClipboardChannel, message: string): void {
+    let data = fromHex(message);
+    channel.receive([data.len(), 0, 0, 0, 3, 0, 0, 0] + data);
+}
+
+## What a channel sends, as hexadecimal digits, without the eight bytes before each piece.
+safe func sent(edits channel: ClipboardChannel): string {
+    var out = "";
+    for (piece in channel.takeOutput()) {
+        out = out + toHex(piece.slice(8, piece.len())) + " ";
+    }
+    return out;
+}
+
+safe func test_clipboard_from_here(): void {
+    let channel = ClipboardChannel();
+    channel.offerText(utf8("a\nb"));
+    expectEq(sent(edits: channel), "", "nothing before the server is ready");
+    give(edits: channel, "0700000010000000010000000100 0c00020000000200 0000".replace(" ", ""));
+    give(edits: channel, "0100000000000000");
+    expectEq(sent(edits: channel), "070000001000000001000000 01000c000200000002000000".replace(" ", "")
+        + " 02000000060000000d0000000000 ", "capabilities, and text on offer");
+    give(edits: channel, "04000000040000000d000000");
+    expectEq(sent(edits: channel), "050001000a00000061000d000a0062000000 ", "Windows line ends and a zero");
+    give(edits: channel, "040000000400000001000000");
+    expectEq(sent(edits: channel), "0500020000000000 ", "a format that is not on offer");
+}
+
+safe func test_clipboard_from_there(): void {
+    let channel = ClipboardChannel();
+    give(edits: channel, "0700000010000000010000000100 0c00020000000200 0000".replace(" ", ""));
+    # two formats: one with the name "x", and text
+    give(edits: channel, "020000000e00000000c0000078000000 0d0000000000".replace(" ", ""));
+    expectEq(sent(edits: channel), "0300010000000000 04000000040000000d000000 ", "accepted, and asked for");
+    # the answer, in two pieces
+    let answer = fromHex("0500010010000000 e9000d000a003dd800de0000ffffffff".replace(" ", ""));
+    channel.receive([24, 0, 0, 0, 1, 0, 0, 0] + answer.slice(0, 11));
+    expect(channel.takeText().is_none(), "not whole yet");
+    channel.receive([24, 0, 0, 0, 2, 0, 0, 0] + answer.slice(11, 24));
+    match channel.takeText() {
+        Some(text) => {
+            expectEq(toHex(text), toHex(utf8("é\n😀")), "one line end, and nothing after the zero");
+        },
+        None => {
+            expect(false, "the text is there");
+        },
+    }
+    expect(channel.takeText().is_none(), "only once");
 }
 
 func test_ntlm_v2_example(): void {

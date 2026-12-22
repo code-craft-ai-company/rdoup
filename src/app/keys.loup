@@ -8,37 +8,7 @@
 
 from loup.ui.backend.contract import (KEY_SPACE, KEY_DELETE, KEY_UNIDENTIFIED, MOD_CTRL, MOD_ALT, MOD_META);
 from base.session import (Key, RemoteSession);
-
-## The characters of UTF-8 text. Bytes that are not UTF-8 are skipped.
-pub func codePoints(data: list[int]): list[int] {
-    var out: list[int] = [];
-    var i = 0;
-    while (i < data.len()) {
-        let first = data[i];
-        var more = 0;
-        var value = first;
-        if (first >= 0xf0) {
-            more = 3;
-            value = first & 7;
-        } else if (first >= 0xe0) {
-            more = 2;
-            value = first & 15;
-        } else if (first >= 0xc0) {
-            more = 1;
-            value = first & 31;
-        }
-        i = i + 1;
-        while (more > 0 and i < data.len() and (data[i] & 0xc0) == 0x80) {
-            value = value * 64 + (data[i] & 63);
-            more = more - 1;
-            i = i + 1;
-        }
-        if (more == 0 and (value < 0x80 or first >= 0xc0)) {
-            out.push(value);
-        }
-    }
-    return out;
-}
+from base.text import (codePoints);
 
 func mayType(code: int, mods: int): bool {
     if ((mods & (MOD_CTRL | MOD_ALT | MOD_META)) != 0) {

@@ -35,7 +35,7 @@ loup build platforms/macos
 ```
 
 The address is optional; the window asks for it. With a connection, Ctrl+Alt+Home disconnects and Ctrl+Alt+End sends
-Ctrl+Alt+Delete.
+Ctrl+Alt+Delete. Text copied on one side can be pasted on the other.
 
 On the computer you connect to, turn on:
 
@@ -59,13 +59,13 @@ Read `src/base` first; the rest builds on it.
 
 | Folder | What it holds |
 |---|---|
-| `src/base` | What a session is (`session.loup`), the remote screen, byte readers and writers, Inflate |
+| `src/base` | What a session is (`session.loup`), the remote screen, byte readers and writers, text encodings, Inflate |
 | `src/vnc` | VNC: the session, the sign-ins, the ZRLE pictures, key names |
-| `src/rdp` | Remote Desktop: the session, the opening messages, NTLM and CredSSP, two kinds of compressed pictures |
+| `src/rdp` | Remote Desktop: the session, the opening messages, NTLM and CredSSP, two kinds of compressed pictures, the clipboard |
 | `src/tls` | A TLS 1.2 client, for Remote Desktop |
 | `src/legacy` | MD4, MD5, DES and RC4. Broken, and required by the two protocols. Not for anything else |
 | `src/link` | Sockets: one module over a table of calls, and a table for each operating system |
-| `src/app` | The window: the form, the keyboard, fitting the remote screen, remembered certificates |
+| `src/app` | The window: the form, the keyboard, the clipboard, fitting the remote screen, remembered certificates |
 | `src/main_*.lphc` | The program for each operating system |
 
 A session (`base.session.RemoteSession`) never touches the network. It is given the bytes that arrived and asked for the
@@ -88,8 +88,9 @@ bytes to send, so that a test can play the server, and `app.connection` can join
 | RDOUP on Windows | Built on Linux and used under Wine, against the same servers. Not yet tried on Windows itself |
 | RDOUP on macOS | Compiles for Apple silicon. Not yet run |
 | VNC | TigerVNC, with and without a password |
-| Apple's sign-in | Tests only. Not yet tried with a Mac |
+| Apple's sign-in | wayvnc, which offers the same one. Not yet tried with a Mac |
+| Clipboard text | Both ways with TigerVNC and xrdp. VNC itself carries only Western European characters |
 | Remote Desktop | xrdp (TLS), and FreeRDP's shadow server (Network Level Authentication). Not yet tried with Windows |
 
-Not there yet: sound, the clipboard, files, several monitors, the server's pointer shapes in Remote Desktop, TLS 1.3,
+Not there yet: sound, copying files and pictures, several monitors, the server's pointer shapes in Remote Desktop, TLS 1.3,
 and Remote Desktop licences (a Windows server with the Remote Desktop Services role may ask for one).
