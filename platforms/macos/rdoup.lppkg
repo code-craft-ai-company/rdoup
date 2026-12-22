@@ -1,0 +1,17 @@
+name = "rdoup"
+version = "0.1.0"
+description = "A remote desktop client of unusual portability, written in Loup"
+authors = ["Code Craft AI"]
+
+[build]
+entry = "../../src/main_macos.lphc"
+mode = "host.native"
+delivery = "native"
+
+# The Loup toolchain's source tree is expected next to this repository.
+[dependencies]
+"loup.ui" = { path = "../../../loup/source/packages/loup/ui" }
+"loup.crypto" = { path = "../../../loup/source/packages/loup/crypto" }
+
+[permissions]
+grant = ["ui", "ui.desktop", "net", "entropy", "fs"]

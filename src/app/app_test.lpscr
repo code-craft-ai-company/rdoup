@@ -1,0 +1,185 @@
+@mode(host.scripted)
+
+# The parts of the window that need no window: reading an address, fitting the picture, translating keys.
+
+from io.fs import (exists, removeDir);
+from debug.assert import (expect, expectEq);
+from loup.ui.backend.contract import (KEY_ENTER, KEY_CTRL, KEY_SHIFT, KEY_UNIDENTIFIED, MOD_CTRL, MOD_SHIFT);
+from app.address import (parseAddress, Protocol);
+from app.keys import (Keyboard, codePoints);
+from app.trust import (KnownComputers, Standing);
+from app.viewport import (fit, toRemote, toWindow, windowRow);
+from base.framebuffer import (Area, Framebuffer, rgb, BLACK);
+from base.session import (Key, Phase, RemoteSession);
+from base.wire import (utf8);
+
+func read(typed: string): string {
+    match parseAddress(typed) {
+        Ok(address) => {
+            let kind = match address.protocol {
+                Protocol.Vnc => "vnc",
+                Protocol.Rdp => "rdp",
+            };
+            return i"{$ kind $} {$ address.host $} {$ address.port $} [{$ address.domain $}][{$ address.user $}]";
+        },
+        Err(reason) => {
+            return i"error: {$ reason $}";
+        },
+    }
+}
+
+func test_addresses(): void {
+    expectEq(read("studio.local"), "vnc studio.local 5900 [][]", "a bare name is VNC");
+    expectEq(read(" vnc://alex@studio.local/ "), "vnc studio.local 5900 [][alex]", "a URL with a user");
+    expectEq(read("lab:2"), "vnc lab 5902 [][]", "a display number");
+    expectEq(read("lab:5907"), "vnc lab 5907 [][]", "a port");
+    expectEq(read("rdp://10.0.0.7"), "rdp 10.0.0.7 3389 [][]", "Remote Desktop");
+    expectEq(read("pc:3389"), "rdp pc 3389 [][]", "its port alone is enough");
+    expectEq(read("rdp://OFFICE\\sam@pc:3390"), "rdp pc 3390 [OFFICE][sam]", "a domain");
+    expectEq(read("rdp://sam@example.org@pc"), "rdp pc 3389 [][sam@example.org]", "an @ in the user name");
+    expectEq(read("[fe80::1]:5901"), "vnc fe80::1 5901 [][]", "IPv6");
+}
+
+func test_addresses_refused(): void {
+    for (typed in ["", "vnc://", "ssh://host", "host:port", "host:70000", "fe80::1", "[]:5900", "[::1]5900"]) {
+        expect(read(typed).starts_with("error"), i"'{$ typed $}' is not an address");
+    }
+}
+
+func test_small_screen_is_centred(): void {
+    let view = fit(640, 480, 1000, 600);
+    expectEq(view.shown.x, 180, "left");
+    expectEq(view.shown.y, 60, "top");
+    expectEq(view.shown.w, 640, "not enlarged");
+    let (x, y) = toRemote(view, 190, 70);
+    expectEq(x, 10, "x");
+    expectEq(y, 10, "y");
+    let (farX, farY) = toRemote(view, 5, 599);
+    expectEq(farX, 0, "left of the picture is its left edge");
+    expectEq(farY, 479, "below the picture is its last row");
+}
+
+func test_large_screen_is_shrunk(): void {
+    let view = fit(2000, 1000, 1000, 800);
+    expectEq(view.shown.w, 1000, "width fills");
+    expectEq(view.shown.h, 500, "the shape is kept");
+    expectEq(view.shown.y, 150, "centred");
+    let area = toWindow(view, Area(x = 100, y = 100, w = 10, h = 10));
+    expect(area.x <= 50 and area.x + area.w >= 55, "covers the change");
+    expect(area.w < 12, "and little more");
+}
+
+func test_shrinking_averages(): void {
+    let screen = Framebuffer();
+    safe {
+        screen.resize(4, 4);
+        # a checkerboard of black and white
+        for (y in 0..4) {
+            for (x in 0..4) {
+                screen.put(x, y, if ((x + y) % 2 == 0) { rgb(255, 255, 255) } else { BLACK });
+            }
+        }
+    }
+    let row = windowRow(screen, fit(4, 4, 2, 2), 0, 0, 2);
+    let grey = row[0] & 255;
+    expect(grey > 120 and grey < 135, "black and white make grey");
+    expectEq(row[0], rgb(grey, grey, grey), "a neutral one, and opaque");
+}
+
+func test_utf8(): void {
+    expectEq(codePoints(utf8("aé€😀")).to_string(), "[97, 233, 8364, 128512]", "one to four bytes");
+    expectEq(codePoints([0x80, 65, 0xe2, 0x82]).to_string(), "[65]", "broken sequences are skipped");
+}
+
+## A session that writes down the keys it is sent.
+class KeyLog implements RemoteSession {
+    pub var log: string = "";
+
+    pub modifier func receive(data: list[int]): void {}
+
+    pub modifier func takeOutput(): list[int] {
+        return [];
+    }
+
+    pub func phase(): Phase {
+        return Phase.Running;
+    }
+
+    pub func screen(): Framebuffer {
+        return Framebuffer();
+    }
+
+    pub func title(): string {
+        return "log";
+    }
+
+    pub modifier func trust(accepted: bool): void {}
+
+    pub modifier func pointer(x: int, y: int, buttons: int): void {}
+
+    pub modifier func wheel(x: int, y: int, notches: int): void {}
+
+    pub modifier func key(key: Key, down: bool): void {
+        let sign = if (down) { "+" } else { "-" };
+        this.log = this.log + i"{$ sign $}{$ key.code $}/{$ key.glyph $} ";
+    }
+}
+
+func test_typed_key_carries_its_text(): void {
+    let session = KeyLog();
+    let keyboard = Keyboard();
+    safe {
+        keyboard.down(session, KEY_SHIFT, 0);
+        keyboard.down(session, 49, MOD_SHIFT);
+        keyboard.text(session, utf8("!"));
+        keyboard.up(session, KEY_SHIFT);
+        keyboard.up(session, 49);
+    }
+    expectEq(session.log, i"+{$ KEY_SHIFT $}/0 +49/33 -{$ KEY_SHIFT $}/0 -49/33 ", "released as it was pressed");
+}
+
+func test_shortcuts_do_not_wait(): void {
+    let session = KeyLog();
+    let keyboard = Keyboard();
+    safe {
+        keyboard.down(session, KEY_CTRL, 0);
+        keyboard.down(session, 67, MOD_CTRL);
+        keyboard.down(session, KEY_ENTER, 0);
+        keyboard.releaseAll(session);
+    }
+    expectEq(session.log, "+267/0 +67/0 +13/0 -267/0 -67/0 -13/0 ", "in order, then all let go");
+}
+
+func test_input_method_text(): void {
+    let session = KeyLog();
+    let keyboard = Keyboard();
+    safe {
+        keyboard.text(session, utf8("é"));
+    }
+    expectEq(session.log, i"+{$ KEY_UNIDENTIFIED $}/233 -{$ KEY_UNIDENTIFIED $}/233 ", "a press and a release");
+}
+
+func test_known_computers(): void {
+    let folder = "/tmp/rdoup-test-known";
+    if (exists(folder)) {
+        removeDir(folder);
+    }
+    let known = KnownComputers(folder);
+    expectEq(standingName(known.standing("pc:3389", "AA:BB")), "new", "never seen");
+    known.remember("pc:3389", "AA:BB");
+    known.remember("other:3389", "CC:DD");
+    expectEq(standingName(known.standing("pc:3389", "AA:BB")), "trusted", "the same certificate");
+    expectEq(standingName(known.standing("pc:3389", "CC:DD")), "changed", "another computer's certificate");
+    known.remember("pc:3389", "EE:FF");
+    expectEq(standingName(known.standing("pc:3389", "EE:FF")), "trusted", "replaced");
+    expectEq(standingName(known.standing("other:3389", "CC:DD")), "trusted", "and the other kept");
+    removeDir(folder);
+}
+
+func standingName(standing: Standing): string {
+    return match standing {
+        Standing.Trusted => "trusted",
+        Standing.New => "new",
+        Standing.Changed => "changed",
+    };
+}

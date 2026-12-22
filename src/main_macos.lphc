@@ -1,0 +1,62 @@
+@mode(host.native)
+
+# RDOUP on macOS: a Cocoa window.
+#
+#     rdoup [ADDRESS]
+#
+# Here the loop takes its state, the controls included, for each run and gives it back; compare `main_linux.lphc`,
+# where it borrows them.
+
+from loup.ui.error import (UiError);
+from loup.ui.backend.contract import (Platform);
+from loup.ui.backend.macos.backend import (MacConfig, MacLoop, macAcquire, macBackend, macClose, macCloseSeen, macOpen, macPorts,
+    macRun, macRunResult);
+from loup.ui.text.atlas_bundled import (bundledFacePort);
+from app.app import (FRAMES_PER_TURN, Host, openApp);
+from link.macos import (macosCalls);
+from link.posix import (posixRandom);
+
+const WIDTH: int = 1024;
+const HEIGHT: int = 720;
+## In place of a time to stop at: never.
+const NO_END: int = -1;
+
+safe func run(address: string): Result[void, UiError] {
+    let system = macAcquire()?;
+    macOpen(system, MacConfig(width = WIDTH, height = HEIGHT, title = "RDOUP"))?;
+    let host = Host(
+        sockets = macosCalls(runtime.net()),
+        random = posixRandom,
+        store = macBackend().surface.storeSpan,
+        platform = Platform.MacOS,
+        folder = runtime.env("HOME").unwrap_or(".") + "/Library/Application Support/RDOUP"
+    );
+    unique var state = MacLoop();
+    let app = openApp(edits: state.ui, macPorts(Some(bundledFacePort())), host, address)?;
+    while (not macCloseSeen()) {
+        app.between(edits: state.ui)?;
+        state.client = app.client();
+        let steps = match state.client {
+            Some(frames) => FRAMES_PER_TURN,
+            None => 1,
+        };
+        state = macRun(takes: state, steps, true, NO_END);
+        macRunResult(state)?;
+    }
+    app.disconnect();
+    macClose();
+    return Ok(());
+}
+
+safe func main(): int {
+    let args = runtime.args();
+    match run(if (args.len() > 0) { args[0] } else { "" }) {
+        Ok(_) => {
+            return 0;
+        },
+        Err(problem) => {
+            println("rdoup: the window could not be opened");
+            return 1;
+        },
+    }
+}

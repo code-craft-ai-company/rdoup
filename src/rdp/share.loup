@@ -1,0 +1,322 @@
+@mode(host.dual)
+
+# rdp.share: what the two sides can do, and the messages of the desktop once it is shared (MS-RDPBCGR 2.2.1.11-22,
+# 2.2.7 and 2.2.8).
+
+from base.session import (Login);
+from base.wire import (ProtocolError, Reader, Writer);
+from rdp.ntlm import (utf16);
+
+pub const DEMAND_ACTIVE: int = 1;
+pub const CONFIRM_ACTIVE: int = 3;
+pub const DEACTIVATE_ALL: int = 6;
+pub const DATA: int = 7;
+
+pub const DATA_UPDATE: int = 2;
+pub const DATA_CONTROL: int = 20;
+pub const DATA_SYNCHRONIZE: int = 31;
+pub const DATA_FONT_LIST: int = 39;
+pub const DATA_FONT_MAP: int = 40;
+pub const DATA_ERROR_INFO: int = 47;
+
+pub const CONTROL_REQUEST: int = 1;
+pub const CONTROL_COOPERATE: int = 4;
+
+## The start of the messages before the desktop is shared: which kind of message it is.
+pub const SECURITY_INFO: int = 0x0040;
+pub const SECURITY_LICENCE: int = 0x0080;
+
+const LICENCE_REQUEST: int = 0x01;
+const LICENCE_STATUS: int = 0xff;
+const VALID_CLIENT: int = 7;
+const NO_LICENCE: int = 2;
+const NO_TRANSITION: int = 2;
+
+const CAN_GENERAL: int = 1;
+const CAN_BITMAP: int = 2;
+const CAN_ORDER: int = 3;
+const CAN_CACHE: int = 4;
+const CAN_POINTER: int = 8;
+const CAN_SHARE: int = 9;
+const CAN_INPUT: int = 13;
+const CAN_FONT: int = 14;
+const CAN_BRUSH: int = 15;
+const CAN_GLYPHS: int = 16;
+const CAN_OFFSCREEN: int = 17;
+const CAN_CHANNELS: int = 20;
+const CAN_FRAGMENTS: int = 26;
+
+## Kinds of input that a server takes.
+const INPUT_SCANCODES: int = 0x0001;
+const INPUT_EXTENDED_MOUSE: int = 0x0004;
+const INPUT_FAST: int = 0x0008;
+const INPUT_UNICODE: int = 0x0010;
+const INPUT_FAST_2: int = 0x0020;
+
+const LOGON_MOUSE: int = 0x0001;
+const LOGON_NO_CTRL_ALT_DEL: int = 0x0002;
+const LOGON_AUTOMATIC: int = 0x0008;
+const LOGON_UNICODE: int = 0x0010;
+const LOGON_MAXIMIZED: int = 0x0020;
+const LOGON_WINDOWS_KEY: int = 0x0100;
+
+## Things a server may leave out to send less: the wallpaper, dragging whole windows, menu animations.
+const LESS_TO_DRAW: int = 0x0007;
+## The most bytes an update may have over all its parts.
+pub const LARGEST_UPDATE: int = 4194304;
+
+## What the server says about itself when it shares the desktop.
+pub struct Offer {
+    pub var shareId: int;
+    pub var width: int;
+    pub var height: int;
+    pub var unicode: bool;
+    pub var fastInput: bool;
+}
+
+## The user's details, which start the Windows session.
+pub func clientInfo(login: Login): list[int] {
+    let out = Writer();
+    let texts = [utf16(login.domain), utf16(login.user), utf16(login.password), [], []];
+    var flags = LOGON_MOUSE | LOGON_NO_CTRL_ALT_DEL | LOGON_UNICODE | LOGON_MAXIMIZED | LOGON_WINDOWS_KEY;
+    if (login.password.len() > 0) {
+        flags = flags | LOGON_AUTOMATIC;
+    }
+    safe {
+        out.u32le(SECURITY_INFO);
+        out.u32le(0);
+        out.u32le(flags);
+        for (text in texts) {
+            out.u16le(text.len());
+        }
+        for (text in texts) {
+            out.put(text);
+            out.zeros(2);
+        }
+        # the client's address (IPv4, not told) and folder (none)
+        out.u16le(2);
+        out.u16le(2);
+        out.zeros(2);
+        out.u16le(2);
+        out.zeros(2);
+        # the time zone: UTC
+        out.zeros(172);
+        out.u32le(0);
+        out.u32le(LESS_TO_DRAW);
+        out.u16le(0);
+    }
+    return out.bytes();
+}
+
+## The server's word on licences.
+pub enum Licence {
+    ## The client is welcome, which servers without a licence service say at once.
+    Granted,
+    ## The server asks for a licence.
+    Asked,
+}
+
+pub func readLicence(data: list[int]): Licence {
+    let input = Reader(data);
+    safe {
+        input.skip(4);
+        let kind = input.u8();
+        input.skip(3);
+        if (kind == LICENCE_REQUEST) {
+            return Licence.Asked;
+        }
+        if (kind != LICENCE_STATUS) {
+            throw ProtocolError("the server wants a Remote Desktop licence, which RDOUP does not have");
+        }
+        let code = input.u32le();
+        if (code != VALID_CLIENT) {
+            throw ProtocolError(i"the server's licensing refused the connection (code {$ code $})");
+        }
+    }
+    return Licence.Granted;
+}
+
+## The answer of a client that has no licence. xrdp asks out of habit and then goes on; a Windows server with the
+## Remote Desktop Services role may insist, and hang up.
+pub func noLicence(): list[int] {
+    let out = Writer();
+    safe {
+        out.u32le(SECURITY_LICENCE);
+        # version 3 of licensing, and 16 bytes from the kind on
+        out.put([LICENCE_STATUS, 3, 16, 0]);
+        out.u32le(NO_LICENCE);
+        out.u32le(NO_TRANSITION);
+        # an empty explanation
+        out.u16le(4);
+        out.u16le(0);
+    }
+    return out.bytes();
+}
+
+## A message of the shared desktop: its size, its kind and who sent it.
+pub func shareMessage(kind: int, user: int, content: list[int]): list[int] {
+    let out = Writer();
+    safe {
+        out.u16le(content.len() + 6);
+        out.u16le(0x10 | kind);
+        out.u16le(user);
+        out.put(content);
+    }
+    return out.bytes();
+}
+
+## A data message.
+pub func dataMessage(kind: int, shareId: int, user: int, content: list[int]): list[int] {
+    let out = Writer();
+    safe {
+        out.u32le(shareId);
+        out.u8(0);
+        # the stream's priority: low
+        out.u8(1);
+        out.u16le(content.len() + 18);
+        out.u8(kind);
+        out.zeros(3);
+        out.put(content);
+    }
+    return shareMessage(DATA, user, out.bytes());
+}
+
+## Reads the server's offer to share, after its header.
+pub func readOffer(content: list[int]): Offer {
+    let input = Reader(content);
+    var offer = Offer(shareId = 0, width = 0, height = 0, unicode = false, fastInput = false);
+    safe {
+        offer.shareId = input.u32le();
+        let nameSize = input.u16le();
+        input.skip(2 + nameSize);
+        let count = input.u16le();
+        input.skip(2);
+        for (i in 0..count) {
+            let kind = input.u16le();
+            let size = input.u16le() - 4;
+            let body = input.take(if (size > 0) { size } else { 0 });
+            let part = Reader(body);
+            if (kind == CAN_BITMAP) {
+                part.skip(8);
+                offer.width = part.u16le();
+                offer.height = part.u16le();
+            } else if (kind == CAN_INPUT) {
+                let flags = part.u16le();
+                offer.unicode = (flags & INPUT_UNICODE) != 0;
+                offer.fastInput = (flags & (INPUT_FAST | INPUT_FAST_2)) != 0;
+            }
+        }
+    }
+    return offer;
+}
+
+## Starts a capability: a type and a length, which counts its own four bytes. `size` bytes must follow.
+safe func startAbility(target: Writer, kind: int, size: int): void {
+    let out = target;
+    out.u16le(kind);
+    out.u16le(size + 4);
+}
+
+safe func putShorts(target: Writer, values: list[int]): void {
+    let out = target;
+    for (value in values) {
+        out.u16le(value);
+    }
+}
+
+## A capability that is all zeros: "I have none of this".
+safe func putNone(target: Writer, kind: int, size: int): void {
+    let out = target;
+    startAbility(out, kind, size);
+    out.zeros(size);
+}
+
+## What RDOUP can do: draw pictures, and nothing cleverer. With no drawing orders and no caches, the server sends every
+## change as a bitmap.
+safe func putAbilities(target: Writer, offer: Offer): void {
+    let out = target;
+    startAbility(out, CAN_GENERAL, 20);
+    # Windows, any version; fast output, long credentials and no compression header on bitmaps
+    putShorts(out, [1, 3, 0x0200, 0, 0, 0x0405, 0, 0, 0, 0x0100]);
+
+    startAbility(out, CAN_BITMAP, 24);
+    # 32 bits a pixel; compression; the 8 allows 32-bit pictures without the unused alpha plane
+    putShorts(out, [32, 1, 1, 1, offer.width, offer.height, 0, 1, 1, 0x0800, 1, 0]);
+
+    startAbility(out, CAN_ORDER, 84);
+    out.zeros(20);
+    # sizes and the two flags that a client must set; then no order at all
+    putShorts(out, [1, 20, 0, 1, 0, 0x000a]);
+    out.zeros(52);
+
+    startAbility(out, CAN_POINTER, 6);
+    putShorts(out, [1, 20, 20]);
+
+    startAbility(out, CAN_INPUT, 84);
+    putShorts(out, [INPUT_SCANCODES | INPUT_EXTENDED_MOUSE | INPUT_UNICODE | INPUT_FAST_2, 0]);
+    # the US layout on a keyboard with 12 function keys, and no input method
+    putShorts(out, [0x0409, 0, 4, 0, 0, 0, 12, 0]);
+    out.zeros(64);
+
+    startAbility(out, CAN_FONT, 4);
+    putShorts(out, [1, 0]);
+
+    startAbility(out, CAN_FRAGMENTS, 4);
+    out.u32le(LARGEST_UPDATE);
+
+    putNone(out, CAN_CACHE, 36);
+    putNone(out, CAN_BRUSH, 4);
+    putNone(out, CAN_GLYPHS, 48);
+    putNone(out, CAN_OFFSCREEN, 8);
+    putNone(out, CAN_CHANNELS, 8);
+    putNone(out, CAN_SHARE, 4);
+}
+
+## How many capabilities `putAbilities` writes.
+const ABILITIES: int = 13;
+
+## The client's side of the deal.
+pub func confirm(offer: Offer): list[int] {
+    let list = Writer();
+    let out = Writer();
+    safe {
+        putAbilities(list, offer);
+        out.u32le(offer.shareId);
+        # the server's own number
+        out.u16le(0x03ea);
+        out.u16le(6);
+        out.u16le(list.len() + 4);
+        # "MSTSC" and a zero
+        out.put([77, 83, 84, 83, 67, 0]);
+        out.u16le(ABILITIES);
+        out.u16le(0);
+        out.put(list.bytes());
+    }
+    return out.bytes();
+}
+
+## Why a server is about to hang up, in words; empty for no particular reason.
+pub func explainEnd(code: int): string {
+    if (code == 0) {
+        return "";
+    }
+    if (code == 0x01 or code == 0x0b or code == 0x0c) {
+        return "the session was ended";
+    }
+    if (code == 0x02) {
+        return "an administrator ended the session";
+    }
+    if (code == 0x03 or code == 0x04) {
+        return "the session was idle, or open, for too long";
+    }
+    if (code == 0x05) {
+        return "someone else connected to this session";
+    }
+    if (code == 0x07 or code == 0x09) {
+        return "this account may not use Remote Desktop";
+    }
+    if (code == 0x0a) {
+        return "the server asks for a newly typed password";
+    }
+    return i"the server ended the session (code {$ code $})";
+}

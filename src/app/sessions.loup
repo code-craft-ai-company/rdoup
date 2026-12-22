@@ -1,0 +1,23 @@
+@mode(host.dual)
+
+# app.sessions: the one place that knows which class speaks which protocol. A new protocol is a class that implements
+# `RemoteSession`, a name in `app.address`, and a line here.
+
+from app.address import (Protocol);
+from base.session import (Login, RemoteSession);
+from rdp.session import (RdpSession);
+from vnc.session import (VncSession);
+
+## A session for a protocol. `random` gives random bytes fit for keys. `width` and `height` are the size of screen to
+## ask for; a VNC server has a screen already and does not ask.
+pub func openSession(protocol: Protocol, login: Login, random: fn(int): list[int], width: int,
+        height: int): RemoteSession {
+    match protocol {
+        Protocol.Vnc => {
+            return VncSession(login, random);
+        },
+        Protocol.Rdp => {
+            return RdpSession(login, random, width, height);
+        },
+    }
+}

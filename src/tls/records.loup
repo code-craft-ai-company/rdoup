@@ -1,0 +1,155 @@
+@mode(host.dual)
+
+# tls.records: TLS 1.2's record layer (RFC 5246 section 6) with AES-GCM (RFC 5288).
+#
+# Everything in TLS travels in records: a type, a version, a length and up to 16 KiB of content. Once the handshake
+# has agreed on keys, each side numbers its records and seals them; the number is part of what the tag covers, so a
+# record that was changed, dropped or repeated does not open.
+
+from base.queue import (ByteQueue);
+from base.wire import (ProtocolError, Writer);
+from tls.gcm import (Gcm, TAG_SIZE);
+
+pub const CHANGE_CIPHER_SPEC: int = 20;
+pub const ALERT: int = 21;
+pub const HANDSHAKE: int = 22;
+pub const APPLICATION_DATA: int = 23;
+
+const TLS_1_2: int = 0x0303;
+const HEADER: int = 5;
+const LARGEST: int = 16384;
+## The part of the nonce that each record carries.
+const EXPLICIT_NONCE: int = 8;
+
+pub struct Record {
+    pub kind: int;
+    pub content: list[int];
+}
+
+## One direction's key and record count.
+class Direction {
+    let gcm: Gcm;
+    ## The four bytes of the nonce that both sides know.
+    let salt: list[int];
+    var count: int = 0;
+
+    new(key: list[int], salt: list[int]) {
+        this.gcm = Gcm(key);
+        this.salt = salt;
+    }
+
+    ## What the tag covers besides the content.
+    func extra(kind: int, size: int): list[int] {
+        let out = Writer();
+        safe {
+            out.u32be(this.count >> 32);
+            out.u32be(this.count & 0xffffffff);
+            out.u8(kind);
+            out.u16be(TLS_1_2);
+            out.u16be(size);
+        }
+        return out.bytes();
+    }
+
+    pub modifier func seal(kind: int, content: list[int]): list[int] {
+        # the record's number is a nonce that cannot repeat
+        let extra = this.extra(kind, content.len());
+        let explicit = extra.slice(0, EXPLICIT_NONCE);
+        this.count = this.count + 1;
+        return explicit + this.gcm.seal(this.salt + explicit, extra, content);
+    }
+
+    pub modifier func open(kind: int, data: list[int]): list[int] {
+        let size = data.len() - EXPLICIT_NONCE - TAG_SIZE;
+        if (size < 0) {
+            throw ProtocolError("TLS: a record is too short");
+        }
+        let extra = this.extra(kind, size);
+        this.count = this.count + 1;
+        let nonce = this.salt + data.slice(0, EXPLICIT_NONCE);
+        match this.gcm.open(nonce, extra, data, EXPLICIT_NONCE, data.len()) {
+            Some(plain) => {
+                return plain;
+            },
+            None => {
+                throw ProtocolError("TLS: a record was damaged or forged on the way");
+            },
+        }
+    }
+}
+
+pub class RecordLayer {
+    let input: ByteQueue;
+    var reading: Option[Direction] = None;
+    var writing: Option[Direction] = None;
+
+    new() {
+        this.input = ByteQueue();
+    }
+
+    ## Seals what is sent from now on.
+    pub modifier func protectWriting(key: list[int], salt: list[int]): void {
+        this.writing = Some(Direction(key, salt));
+    }
+
+    ## Expects sealed records from now on.
+    pub modifier func protectReading(key: list[int], salt: list[int]): void {
+        this.reading = Some(Direction(key, salt));
+    }
+
+    pub modifier func receive(data: list[int]): void {
+        safe {
+            this.input.put(data);
+        }
+    }
+
+    ## The next whole record, once it has arrived.
+    pub modifier func next(): Option[Record] {
+        if (not this.input.has(HEADER)) {
+            return None;
+        }
+        let kind = this.input.peek(0);
+        let size = this.input.peekU16be(3);
+        if (this.input.peek(1) != 3 or size > LARGEST + 2048) {
+            throw ProtocolError("the server does not speak TLS");
+        }
+        if (not this.input.has(HEADER + size)) {
+            return None;
+        }
+        var content: list[int] = [];
+        safe {
+            this.input.take(HEADER);
+            content = this.input.take(size);
+        }
+        match this.reading {
+            Some(direction) => {
+                safe {
+                    content = direction.open(kind, content);
+                }
+            },
+            None => {},
+        }
+        return Some(Record(kind = kind, content = content));
+    }
+
+    ## `content` as records ready to send.
+    pub modifier func wrap(kind: int, content: list[int]): list[int] {
+        var out: list[int] = [];
+        var at = 0;
+        while (at < content.len()) {
+            let end = if (content.len() - at > LARGEST) { at + LARGEST } else { content.len() };
+            var part = content.slice(at, end);
+            match this.writing {
+                Some(direction) => {
+                    safe {
+                        part = direction.seal(kind, part);
+                    }
+                },
+                None => {},
+            }
+            out = out + [kind, 3, 3, part.len() >> 8, part.len() & 255] + part;
+            at = end;
+        }
+        return out;
+    }
+}

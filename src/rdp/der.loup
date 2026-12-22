@@ -1,0 +1,115 @@
+@mode(host.dual)
+
+# rdp.der: writing and walking ASN.1's DER, the encoding of CredSSP's messages and of the connection's first exchange.
+#
+# An element is a tag, a length and a content, and a content may be more elements, so a message is built from the
+# inside out with nested calls.
+
+from base.wire import (ProtocolError);
+
+pub const INTEGER: int = 0x02;
+pub const OCTETS: int = 0x04;
+pub const SEQUENCE: int = 0x30;
+
+## One element. The tag may have more than one byte.
+pub func wrapped(tag: list[int], content: list[int]): list[int] {
+    let size = content.len();
+    var head = [size];
+    if (size >= 128) {
+        head = if (size < 256) { [0x81, size] } else { [0x82, size >> 8, size & 255] };
+    }
+    return tag + head + content;
+}
+
+pub func element(tag: int, content: list[int]): list[int] {
+    return wrapped([tag], content);
+}
+
+## The tag of a sequence's numbered field, `[n]` in the definitions.
+pub func field(number: int, content: list[int]): list[int] {
+    return element(0xa0 + number, content);
+}
+
+## A number that is not negative.
+pub func integer(value: int): list[int] {
+    var content = [value & 255];
+    var rest = value >> 8;
+    while (rest > 0) {
+        content = [rest & 255] + content;
+        rest = rest >> 8;
+    }
+    if (content[0] >= 128) {
+        # a set top bit would make it negative
+        content = [0] + content;
+    }
+    return element(INTEGER, content);
+}
+
+## An element found in a message: its tag, its content and where the next one starts.
+pub struct Found {
+    pub tag: int;
+    pub content: list[int];
+    pub next: int;
+}
+
+## The size of the header at the start of `data` and of the content after it; `None` when more bytes are needed.
+pub func measure(data: list[int], at: int): Option[tuple[int, int]] {
+    if (data.len() < at + 2) {
+        return None;
+    }
+    let first = data[at + 1];
+    if (first < 128) {
+        return Some((2, first));
+    }
+    let count = first - 128;
+    if (count < 1 or count > 4) {
+        throw ProtocolError("a message has an impossible length");
+    }
+    if (data.len() < at + 2 + count) {
+        return None;
+    }
+    var size = 0;
+    for (i in 0..count) {
+        size = (size << 8) | data[at + 2 + i];
+    }
+    return Some((2 + count, size));
+}
+
+## The element at `at`.
+pub func find(data: list[int], at: int): Found {
+    match measure(data, at) {
+        Some(sizes) => {
+            let (head, size) = sizes;
+            let end = at + head + size;
+            if (end > data.len()) {
+                throw ProtocolError("a message was cut short");
+            }
+            return Found(tag = data[at], content = data.slice(at + head, end), next = end);
+        },
+        None => {
+            throw ProtocolError("a message was cut short");
+        },
+    }
+}
+
+## The content of the field `[number]` in a sequence's content.
+pub func fieldOf(content: list[int], number: int): Option[list[int]] {
+    var at = 0;
+    while (at < content.len()) {
+        let found = find(content, at);
+        if (found.tag == 0xa0 + number) {
+            return Some(found.content);
+        }
+        at = found.next;
+    }
+    return None;
+}
+
+## The value of an INTEGER element.
+pub func numberOf(data: list[int]): int {
+    var value = 0;
+    for (byte in find(data, 0).content) {
+        value = (value << 8) | byte;
+    }
+    return value;
+}

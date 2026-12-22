@@ -1,0 +1,431 @@
+@mode(host.native)
+
+# app.app: RDOUP itself, the same on every operating system.
+#
+# The window's run loop belongs to Loup UI's backend for that system. Each `main_*` file opens a window with it, and
+# then takes turns: `App.between`, where nothing is being drawn and the controls may be changed, and a short run of
+# the loop. With no connection the loop sleeps until the user does something. With one it draws steadily, and gives
+# RDOUP every frame through `App.client()` to move the network along.
+#
+# Two pages share the window: the form, drawn by Loup UI, and the remote screen, whose pixels RDOUP puts in the window
+# itself.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (DeviceRect, Fixed, Point, Size);
+from loup.ui.mem import (TextByteSource);
+from loup.ui.backend.common.frameclient import (FrameClient);
+from loup.ui.backend.contract import (FrameInputs, InputEvent, Platform, WheelUnit, KEY_ALT, KEY_CTRL, KEY_DELETE, KEY_END,
+    KEY_HOME, MOD_ALT, MOD_CTRL, inputCount, inputEvent, inputRecord);
+from loup.ui.core.frame import (DamageSet, damageAdd, damageFinish, damageNone);
+from loup.ui.core.ports import (Ports);
+from loup.ui.core.ui import (Ui, surfaceRect);
+from loup.ui.core.windows import (windowRepaint, windowResize, windowScale, windowSize);
+from loup.ui.paint.tile import (Tile);
+from app.address import (parseAddress);
+from app.connection import (Connection);
+from app.form import (Form, FormState, Wish, buildForm, fieldText);
+from app.keys import (Keyboard);
+from app.sessions import (openSession);
+from app.trust import (KnownComputers, Standing);
+from app.viewport import (Viewport, fit, toRemote, toWindow, windowRow);
+from base.framebuffer import (Area, BLACK);
+from base.session import (Key, Login, Phase, RemoteSession, LEFT_BUTTON, MIDDLE_BUTTON, RIGHT_BUTTON);
+from link.calls import (SocketCalls);
+from link.tcp import (TcpLink);
+
+## Frames the backend's loop runs with a connection before `between` is called.
+pub const FRAMES_PER_TURN: int = 4;
+## Turns the loop goes on drawing after the form changed, so that the change reaches the screen before the loop sleeps.
+const SETTLING_TURNS: int = 4;
+const TILE: int = 4096;
+const NOTHING: Area = Area(x = 0, y = 0, w = 0, h = 0);
+
+## What RDOUP needs from an operating system.
+pub struct Host {
+    pub sockets: SocketCalls;
+    pub random: fn(int): list[int];
+    ## Puts pixels in the window: (window, row, first column, pixels, first pixel, count).
+    pub store: fn(int, int, int, reads Tile, int, int): void;
+    pub platform: Platform;
+    ## The folder for RDOUP's own files.
+    pub folder: string;
+}
+
+pub class App {
+    let host: Host;
+    let form: Form;
+    let known: KnownComputers;
+    var connection: Option[Connection] = None;
+    ## The computer's host name and port.
+    var computer: string = "";
+    var fingerprint: string = "";
+    ## Whether the remote screen fills the window; the form does otherwise.
+    var remote: bool = false;
+    ## The user pressed the key that disconnects.
+    var leaving: bool = false;
+    ## The window's size in device-independent units, and the pixels in one of them.
+    var size: Size;
+    var scale: Fixed = Fixed.one();
+    ## The sentence on the form.
+    var shown: string = "";
+    var settling: int = SETTLING_TURNS;
+    let keyboard: Keyboard;
+    var buttons: int = 0;
+    ## The wheel's movement that does not make a whole notch yet.
+    var turned: Fixed = Fixed.zero();
+    ## The fit in use, with the remote screen's resize count it was made for.
+    var view: Viewport;
+    var viewFor: int = -1;
+
+    new(host: Host, form: Form) {
+        this.host = host;
+        this.form = form;
+        this.known = KnownComputers(host.folder);
+        this.size = Size.zero();
+        this.keyboard = Keyboard();
+        this.view = fit(1, 1, 1, 1);
+    }
+
+    ## The frame client for the next turn of the window's loop: none when the loop may sleep until the user acts.
+    pub func client(): Option[FrameClient] {
+        if (this.settling == 0 and not this.isMoving()) {
+            return None;
+        }
+        let app = this;
+        return Some(FrameClient(frame = func(reads inputs: FrameInputs, now: int): Result[DamageSet, UiError] {
+            safe {
+                return Ok(app.frame(inputs));
+            }
+        }, withUi = not this.remote));
+    }
+
+    ## Whether there is a connection that goes on by itself, and does not wait for the user's trust.
+    func isMoving(): bool {
+        return match this.connection {
+            Some(connection) => match connection.phase() {
+                Phase.AskTrust(fingerprint) => false,
+                _ => true,
+            },
+            None => false,
+        };
+    }
+
+    ## One frame with a connection: moves the network along, and on the remote page passes the window's events on and
+    ## draws what changed.
+    safe modifier func frame(reads inputs: FrameInputs): DamageSet {
+        match this.connection {
+            Some(connection) => {
+                connection.turn();
+                if (this.remote) {
+                    for (i in 0..inputCount(inputs)) {
+                        this.remoteEvent(connection.session, inputEvent(inputs, inputRecord(inputs, i)));
+                    }
+                    this.keyboard.settle(connection.session);
+                    connection.flush();
+                    return this.paint(connection.session);
+                }
+            },
+            None => {},
+        }
+        return damageNone();
+    }
+
+    ## Events for the remote computer.
+    safe modifier func remoteEvent(session: RemoteSession, event: InputEvent): void {
+        match event {
+            InputEvent.PointerMove(at, held, kind) => {
+                this.pointer(session, at);
+            },
+            InputEvent.PointerButton(at, button, down, clicks) => {
+                let known = button & (LEFT_BUTTON | RIGHT_BUTTON | MIDDLE_BUTTON);
+                this.buttons = if (down) { this.buttons | known } else { this.buttons & bnot known };
+                this.pointer(session, at);
+            },
+            InputEvent.Wheel(delta, unit, at) => {
+                this.wheel(session, delta, unit, at);
+            },
+            InputEvent.KeyDown(code, mods, repeat) => {
+                let both = MOD_CTRL | MOD_ALT;
+                if ((mods & both) == both and code == KEY_HOME) {
+                    this.leaving = true;
+                } else if ((mods & both) == both and code == KEY_END) {
+                    # the local system keeps Ctrl+Alt+Delete for itself; Ctrl and Alt are down already
+                    session.key(Key(code = KEY_DELETE), true);
+                    session.key(Key(code = KEY_DELETE), false);
+                } else {
+                    this.keyboard.down(session, code, mods);
+                }
+            },
+            InputEvent.KeyUp(code, mods) => {
+                this.keyboard.up(session, code);
+            },
+            InputEvent.Text(source) => {
+                this.keyboard.text(session, bytesOf(source));
+            },
+            InputEvent.Commit(source) => {
+                this.keyboard.text(session, bytesOf(source));
+            },
+            InputEvent.WindowResized(size) => {
+                this.size = size;
+                this.viewFor = -1;
+            },
+            InputEvent.ScaleChanged(scale) => {
+                this.scale = scale;
+                this.viewFor = -1;
+            },
+            InputEvent.FocusOut => {
+                this.keyboard.releaseAll(session);
+            },
+            _ => {},
+        }
+    }
+
+    ## The remote pixel under a place in the window.
+    func remotePoint(at: Point): tuple[int, int] {
+        return toRemote(this.view, (at.x * this.scale).floor(), (at.y * this.scale).floor());
+    }
+
+    func pointer(session: RemoteSession, at: Point): void {
+        let (x, y) = this.remotePoint(at);
+        session.pointer(x, y, this.buttons);
+    }
+
+    modifier func wheel(session: RemoteSession, delta: Point, unit: WheelUnit, at: Point): void {
+        # a notch of a mouse wheel is three lines, or about 48 pixels of a touchpad
+        let perNotch = match unit {
+            WheelUnit.Line => 3,
+            WheelUnit.Px => 48,
+        };
+        this.turned = this.turned + delta.y.divInt(perNotch);
+        let notches = this.turned.toIntTrunc();
+        if (notches != 0) {
+            this.turned = this.turned - Fixed.from(notches);
+            let (x, y) = this.remotePoint(at);
+            # Loup UI scrolls down with a positive number, a session up
+            session.wheel(x, y, -notches);
+        }
+    }
+
+    ## Draws the part of the remote screen that changed, and everything after a resize.
+    safe modifier func paint(session: RemoteSession): DamageSet {
+        let screen = session.screen();
+        let width = (this.size.width * this.scale).ceil();
+        let height = (this.size.height * this.scale).ceil();
+        let window = Area(x = 0, y = 0, w = width, h = height);
+        var changed = NOTHING;
+        var dirty = NOTHING;
+        safe {
+            dirty = screen.takeDirty();
+        }
+        if (this.viewFor != screen.resizes()) {
+            this.view = fit(screen.width(), screen.height(), width, height);
+            this.viewFor = screen.resizes();
+            this.clear(window);
+            this.draw(session, this.view.shown);
+            changed = window;
+        } else if (not dirty.isEmpty()) {
+            changed = toWindow(this.view, dirty);
+            this.draw(session, changed);
+        }
+        var damage = damageNone();
+        if (not changed.isEmpty()) {
+            damageAdd(edits: damage, rectOf(changed), rectOf(window));
+            damageFinish(edits: damage);
+        }
+        return damage;
+    }
+
+    ## Paints `area` of the window black.
+    func clear(area: Area): void {
+        unique let tile = Tile();
+        for (i in 0..TILE) {
+            tile.px[i] = BLACK;
+        }
+        let store = this.host.store;
+        for (y in area.y..area.y + area.h) {
+            var x = area.x;
+            while (x < area.x + area.w) {
+                let count = shorter(area.x + area.w - x, TILE);
+                store(1, y, x, tile, 0, count);
+                x = x + count;
+            }
+        }
+    }
+
+    ## Puts the remote pixels that `area` of the window shows into the window.
+    func draw(session: RemoteSession, area: Area): void {
+        unique let tile = Tile();
+        let screen = session.screen();
+        let store = this.host.store;
+        for (y in area.y..area.y + area.h) {
+            var x = area.x;
+            while (x < area.x + area.w) {
+                let count = shorter(area.x + area.w - x, TILE);
+                let row = windowRow(screen, this.view, x, y, count);
+                for (i in 0..count) {
+                    tile.px[i] = row[i];
+                }
+                store(1, y, x, tile, 0, count);
+                x = x + count;
+            }
+        }
+    }
+
+    ## Between two turns of the loop: does what a button asked, and shows how the connection is doing.
+    pub safe modifier func between(edits ui: Ui): Result[void, UiError] {
+        if (this.settling > 0) {
+            this.settling = this.settling - 1;
+        }
+        match this.form.takeWish(edits: ui) {
+            Wish.Connect => {
+                this.connect(edits: ui)?;
+            },
+            Wish.Trust => {
+                this.known.remember(this.computer, this.fingerprint);
+                this.answerTrust(true);
+            },
+            Wish.Cancel => {
+                this.disconnect();
+                this.show(edits: ui, FormState.Idle, "Cancelled.")?;
+            },
+            Wish.Nothing => {},
+        }
+        match this.connection {
+            Some(connection) => {
+                match connection.phase() {
+                    Phase.Opening(step) => {
+                        this.show(edits: ui, FormState.Busy, step)?;
+                    },
+                    Phase.AskTrust(fingerprint) => {
+                        this.askTrust(edits: ui, fingerprint)?;
+                    },
+                    Phase.Running => {
+                        if (this.leaving) {
+                            this.leave(edits: ui, "Disconnected.")?;
+                        } else if (not this.remote) {
+                            this.remote = true;
+                            this.size = windowSize(ui.core.windows, 0);
+                            this.scale = windowScale(ui.core.windows, 0);
+                        }
+                    },
+                    Phase.Closed(reason) => {
+                        this.leave(edits: ui, reason)?;
+                    },
+                }
+            },
+            None => {},
+        }
+        return Ok(());
+    }
+
+    ## Asks the user about a certificate, unless this computer showed the same one before.
+    safe modifier func askTrust(edits ui: Ui, fingerprint: string): Result[void, UiError] {
+        this.fingerprint = fingerprint;
+        let introduction = match this.known.standing(this.computer, fingerprint) {
+            Standing.Trusted => "",
+            Standing.New => "This computer is new here.",
+            Standing.Changed => "WARNING: another computer may be posing as this one.",
+        };
+        if (introduction.len() == 0) {
+            this.answerTrust(true);
+            return Ok(());
+        }
+        # the form has room for six lines, which must hold the whole fingerprint
+        let question = i"{$ introduction $} Its certificate: {$ fingerprint $}";
+        return this.show(edits: ui, FormState.Asking, question);
+    }
+
+    func answerTrust(accepted: bool): void {
+        match this.connection {
+            Some(connection) => {
+                connection.session.trust(accepted);
+            },
+            None => {},
+        }
+    }
+
+    ## Starts the connection the form describes.
+    safe modifier func connect(edits ui: Ui): Result[void, UiError] {
+        match parseAddress(fieldText(edits: ui, this.form.address)) {
+            Err(problem) => {
+                return this.show(edits: ui, FormState.Idle, problem);
+            },
+            Ok(address) => {
+                let typed = fieldText(edits: ui, this.form.user);
+                let login = Login(
+                    user = if (typed.len() > 0) { typed } else { address.user },
+                    domain = address.domain,
+                    password = fieldText(edits: ui, this.form.password)
+                );
+                # a Windows session is made as large as the window
+                let window = surfaceRect(ui.core, 0);
+                let session = openSession(address.protocol, login, this.host.random, window.x1, window.y1);
+                this.disconnect();
+                this.computer = i"{$ address.host $}:{$ address.port $}";
+                this.connection = Some(Connection(session, TcpLink(this.host.sockets, address.host, address.port)));
+            },
+        }
+        return Ok(());
+    }
+
+    ## Ends the connection and shows the form again, with the reason on it.
+    safe modifier func leave(edits ui: Ui, reason: string): Result[void, UiError] {
+        this.disconnect();
+        if (this.remote) {
+            this.remote = false;
+            # the form has not been drawn, nor heard of a new size, since the remote screen covered it
+            windowResize(edits: ui.core.windows, 0, this.size, this.scale);
+            windowRepaint(edits: ui.core.windows, 0);
+        }
+        return this.show(edits: ui, FormState.Idle, reason);
+    }
+
+    ## Changes the form, and has it drawn. No two states of the form have the same sentence.
+    safe modifier func show(edits ui: Ui, state: FormState, sentence: string): Result[void, UiError] {
+        if (sentence != this.shown) {
+            this.shown = sentence;
+            this.form.show(edits: ui, state, sentence)?;
+            this.settling = SETTLING_TURNS;
+        }
+        return Ok(());
+    }
+
+    ## Ends the connection, if there is one.
+    pub safe modifier func disconnect(): void {
+        match this.connection {
+            Some(connection) => {
+                this.keyboard.releaseAll(connection.session);
+                connection.flush();
+                connection.close();
+            },
+            None => {},
+        }
+        this.connection = None;
+        this.leaving = false;
+        this.buttons = 0;
+        this.viewFor = -1;
+    }
+}
+
+func shorter(a: int, b: int): int {
+    return if (a < b) { a } else { b };
+}
+
+func rectOf(area: Area): DeviceRect {
+    return DeviceRect.of(area.x, area.y, area.x + area.w, area.y + area.h);
+}
+
+func bytesOf(source: TextByteSource): list[int] {
+    let byteAt = source.byteAt;
+    var out: list[int] = [];
+    for (i in 0..source.length) {
+        out.push(byteAt(i));
+    }
+    return out;
+}
+
+## Builds RDOUP's form in `ui` and the app around it. `address` is what the address field starts with.
+pub safe func openApp(edits ui: Ui, ports: Ports, host: Host, address: string): Result[App, UiError] {
+    let form = buildForm(edits: ui, ports, host.platform, address)?;
+    return Ok(App(host, form));
+}

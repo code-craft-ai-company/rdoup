@@ -1,0 +1,198 @@
+@mode(host.native)
+
+# app.form: the window's first page, made of Loup UI controls: which computer, who signs in, and how it is going.
+#
+# Everything in Loup UI that can refuse answers a `Result`. The building functions here answer one too, so a `?` after
+# a call takes its value or ends the function with its error, and the code reads from top to bottom.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Axis, Fixed, Thickness);
+from loup.ui.text_host import (sourceOf, textString);
+from loup.ui.backend.contract import (Platform);
+from loup.ui.controls.app_router import (appRouter);
+from loup.ui.controls.button import (ButtonContent, buttonInvokes, buttonNew, buttonSetCancel, buttonSetDefault,
+    buttonSetEnabled);
+from loup.ui.controls.host import (controlsInstall, controlsUseTheme);
+from loup.ui.controls.text import (textNew, textSetLayout, textSetText);
+from loup.ui.controls.textfield import (TextField, textFieldNew, textFieldOptions, textFieldSetPlaceholder);
+from loup.ui.controls.textfield_ops import (textFieldStyle);
+from loup.ui.core.element import (ElementKind, NodeId, appendChild, elementNew);
+from loup.ui.core.input import (inputUsePlatform);
+from loup.ui.core.layout import (Alignment, Visibility);
+from loup.ui.core.ports import (Ports);
+from loup.ui.core.props import (setHorizontalAlignment, setMargin, setOrientation, setSpacing, setVerticalAlignment,
+    setVisibility, setWidth);
+from loup.ui.core.route import (projectionSlot);
+from loup.ui.core.ui import (Preload, Ui, defaultBudgets, uiCreate, uiRoot, uiSetProjection, uiSetRouter);
+from loup.ui.platform.defaults import (platformRows);
+from loup.ui.text.para import (TextTrimming);
+from loup.ui.theme.build import (Theme, ThemeBuilder, ThemeSource, VARIANT_LIGHT, VARIANT_SYSTEM, themeBuild);
+from loup.ui.theme.default import (defaultThemeRow);
+from loup.ui.theme.roles import (ButtonKind, TY_BODY, TY_CAPTION, TY_LABEL, TY_TITLE);
+
+const FORM_WIDTH: int = 460;
+const GAP: int = 6;
+const VARIANT: int = VARIANT_LIGHT;
+
+## What the user asked for with a button, until the app has seen to it.
+pub enum Wish {
+    Nothing,
+    Connect,
+    Trust,
+    Cancel,
+}
+
+## What the form shows besides its fields.
+pub enum FormState {
+    ## Ready for an address.
+    Idle,
+    ## A connection is being made.
+    Busy,
+    ## The user must decide about a certificate.
+    Asking,
+}
+
+pub class Form {
+    pub let address: TextField;
+    pub let user: TextField;
+    pub let password: TextField;
+    let status: NodeId;
+    let connect: NodeId;
+    let trust: NodeId;
+    let cancel: NodeId;
+    ## How often each control had been used when `takeWish` last looked.
+    var connects: int = 0;
+    var trusts: int = 0;
+    var cancels: int = 0;
+    ## A connection is being made: Enter must not start another.
+    var busy: bool = false;
+
+    new(address: TextField, user: TextField, password: TextField, status: NodeId, connect: NodeId, trust: NodeId,
+            cancel: NodeId) {
+        this.address = address;
+        this.user = user;
+        this.password = password;
+        this.status = status;
+        this.connect = connect;
+        this.trust = trust;
+        this.cancel = cancel;
+    }
+
+    ## What the user asked for since the last call. Loup UI counts a button's presses, and the times Enter was pressed
+    ## in a field, in signals; a count that grew is a wish.
+    pub safe modifier func takeWish(edits ui: Ui): Wish {
+        let connects = buttonInvokes(edits: ui.signals, ui.core.elements, this.connect)
+            + this.address.commits.get(edits: ui.signals) + this.user.commits.get(edits: ui.signals)
+            + this.password.commits.get(edits: ui.signals);
+        let trusts = buttonInvokes(edits: ui.signals, ui.core.elements, this.trust);
+        let cancels = buttonInvokes(edits: ui.signals, ui.core.elements, this.cancel);
+        var wish = Wish.Nothing;
+        if (cancels > this.cancels) {
+            wish = Wish.Cancel;
+        } else if (trusts > this.trusts) {
+            wish = Wish.Trust;
+        } else if (connects > this.connects and not this.busy) {
+            wish = Wish.Connect;
+        }
+        this.connects = connects;
+        this.trusts = trusts;
+        this.cancels = cancels;
+        return wish;
+    }
+
+    ## Shows a sentence and the buttons that go with a state.
+    pub modifier func show(edits ui: Ui, state: FormState, sentence: string): Result[void, UiError] {
+        textSetText(edits: ui, this.status, sourceOf(sentence))?;
+        let (busy, asking) = match state {
+            FormState.Idle => (false, false),
+            FormState.Busy => (true, false),
+            FormState.Asking => (true, true),
+        };
+        this.busy = busy;
+        buttonSetEnabled(edits: ui, this.connect, not busy)?;
+        setVisibility(edits: ui.core.elements, this.trust, visibleWhen(asking))?;
+        setVisibility(edits: ui.core.elements, this.cancel, visibleWhen(busy))?;
+        return Ok(());
+    }
+}
+
+func visibleWhen(shown: bool): Visibility {
+    return if (shown) { Visibility.Visible } else { Visibility.Collapsed };
+}
+
+## The text in a field.
+pub safe func fieldText(edits ui: Ui, field: TextField): string {
+    return textString(ui.core.elements.texts, field.text.get(edits: ui.signals));
+}
+
+## The colour of everything until the theme's colours arrive.
+func white(role: int): int {
+    return 0xffffffff;
+}
+
+## A caption above a text field, both added to `parent`.
+safe func labelledField(edits ui: Ui, reads theme: Theme, parent: NodeId, caption: string, hint: string, text: string,
+        secret: bool): Result[TextField, UiError] {
+    let label = textNew(edits: ui, theme, VARIANT, parent, sourceOf(caption), TY_LABEL)?;
+    setMargin(edits: ui.core.elements, label, Thickness.of(Fixed.zero(), Fixed.from(GAP), Fixed.zero(), Fixed.zero()))?;
+    var options = textFieldOptions();
+    options.secret = secret;
+    let field = textFieldNew(edits: ui, sourceOf(text), options, textFieldStyle(theme, VARIANT))?;
+    setWidth(edits: ui.core.elements, field.host, Some(Fixed.from(FORM_WIDTH)))?;
+    appendChild(edits: ui.core.elements, parent, field.host)?;
+    textFieldSetPlaceholder(edits: ui, field, sourceOf(hint))?;
+    return Ok(field);
+}
+
+safe func captionedButton(edits ui: Ui, reads theme: Theme, parent: NodeId, kind: ButtonKind, caption: string): Result[NodeId, UiError] {
+    return buttonNew(edits: ui, theme, VARIANT, parent, kind, ButtonContent.Text(sourceOf(caption)), None, None);
+}
+
+## Builds the form in `ui`. `address` is what the address field starts with.
+pub safe func buildForm(edits ui: Ui, ports: Ports, platform: Platform, address: string): Result[Form, UiError] {
+    unique let theme = Theme();
+    unique let builder = ThemeBuilder();
+    themeBuild(edits: theme, edits: builder, ThemeSource(rows = defaultThemeRow, platform = platformRows(platform)))?;
+    uiCreate(edits: ui, ports, defaultBudgets(), Preload(roleCount = 1, roleColor = white))?;
+    controlsInstall(edits: ui)?;
+    uiSetRouter(edits: ui, appRouter());
+    uiSetProjection(edits: ui, projectionSlot);
+    inputUsePlatform(edits: ui.core.input, platform)?;
+    controlsUseTheme(edits: ui, theme, VARIANT_SYSTEM)?;
+
+    # a column in the middle of the window
+    let column = elementNew(edits: ui.core.elements, ElementKind.Linear, 0)?;
+    setOrientation(edits: ui.core.elements, column, Axis.Vertical)?;
+    setSpacing(edits: ui.core.elements, column, Fixed.from(GAP))?;
+    setHorizontalAlignment(edits: ui.core.elements, column, Alignment.Center)?;
+    setVerticalAlignment(edits: ui.core.elements, column, Alignment.Center)?;
+    setWidth(edits: ui.core.elements, column, Some(Fixed.from(FORM_WIDTH)))?;
+    appendChild(edits: ui.core.elements, uiRoot(ui), column)?;
+
+    textNew(edits: ui, theme, VARIANT, column, sourceOf("RDOUP"), TY_TITLE)?;
+    textNew(edits: ui, theme, VARIANT, column, sourceOf("Remote desktop of unusual portability"), TY_BODY)?;
+    let computer = labelledField(edits: ui, theme, column, "Computer", "vnc://linux-or-mac or rdp://windows", address,
+        false)?;
+    let user = labelledField(edits: ui, theme, column, "User name", "not needed by most VNC servers", "", false)?;
+    let password = labelledField(edits: ui, theme, column, "Password", "", "", true)?;
+
+    let row = elementNew(edits: ui.core.elements, ElementKind.Linear, 0)?;
+    setOrientation(edits: ui.core.elements, row, Axis.Horizontal)?;
+    setSpacing(edits: ui.core.elements, row, Fixed.from(GAP))?;
+    setMargin(edits: ui.core.elements, row, Thickness.symmetric(Fixed.zero(), Fixed.from(GAP * 2)))?;
+    appendChild(edits: ui.core.elements, column, row)?;
+    let connect = captionedButton(edits: ui, theme, row, ButtonKind.Primary, "Connect")?;
+    let trust = captionedButton(edits: ui, theme, row, ButtonKind.Standard, "Trust this computer")?;
+    let cancel = captionedButton(edits: ui, theme, row, ButtonKind.Standard, "Cancel")?;
+    buttonSetDefault(edits: ui.core.elements, connect, true)?;
+    buttonSetCancel(edits: ui.core.elements, cancel, true)?;
+    setVisibility(edits: ui.core.elements, trust, Visibility.Collapsed)?;
+    setVisibility(edits: ui.core.elements, cancel, Visibility.Collapsed)?;
+
+    let status = textNew(edits: ui, theme, VARIANT, column, sourceOf(""), TY_BODY)?;
+    textSetLayout(edits: ui.core.elements, status, true, TextTrimming.NoTrimming, 6)?;
+    let help = "While connected: Ctrl+Alt+Home disconnects, Ctrl+Alt+End sends Ctrl+Alt+Delete.";
+    let note = textNew(edits: ui, theme, VARIANT, column, sourceOf(help), TY_CAPTION)?;
+    textSetLayout(edits: ui.core.elements, note, true, TextTrimming.NoTrimming, 3)?;
+    return Ok(Form(computer, user, password, status, connect, trust, cancel));
+}

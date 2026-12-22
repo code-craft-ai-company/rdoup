@@ -1,0 +1,166 @@
+@mode(host.scripted)
+
+# Remote Desktop's parts against the worked examples of Microsoft's specifications.
+
+from debug.assert import (expect, expectEq, expectThrows);
+from base.wire import (toHex, fromHex);
+from rdp.der import (element, field, fieldOf, find, integer, numberOf);
+from rdp.ntlm import (passwordKey, proveV2, utf16);
+from rdp.planar import (unpackPlanar);
+from rdp.rle import (toPixel, unpackPlain, unpackRle);
+from rdp.scancode import (EXTENDED, scanCodeOf, typesAsUs);
+
+# One picture (see `pictureAt`), as FreeRDP 2.11 compresses it in each way.
+const WIDTH: int = 24;
+const HEIGHT: int = 12;
+const PACKED_15: string = "81586266586282ff7f586268586287382c5843f8577866987a1809b81d11875801f81578249838184bb85fd8721187f8577866987a1809"
+    + "b81dd830584311804878249838184bb85fd8725801f815c601c605c609c60dc615c619c61dff7fc629c62dc631c635c63dc641c645c649"
+    + "c651c655c659c65dc665c669c66dc671860186058609860d86158619861dff7f8629862d86318635863d86418645864986518655865986"
+    + "5d86658669866d8671460146054609460d46154619461dff7f4629462d46314635463d464146454649465146554659465d46654669466d"
+    + "4671060106050609060d06150619061dff7f0629062d06310635063d064106450649065106550659065d06650669066d06711011603f10"
+    + "11";
+const PACKED_16: string = "81b8c466b8c482ffffb8c468b8c4875858b886f8afd8cc38f51812583b1187b802f82bd8483871189658bfb8e51187f8afd8cc38f51812"
+    + "583bb8619886118048d8483871189658bfb8e59802f82b8603860b8613861b862b8633863bffff8653865b8663866b867b8683868b8693"
+    + "86a386ab86b386bb86cb86d386db86e30603060b0613061b062b0633063bffff0653065b0663066b067b0683068b069306a306ab06b306"
+    + "bb06cb06d306db06e38602860a8612861a862a8632863affff8652865a8662866a867a8682868a869286a286aa86b286ba86ca86d286da"
+    + "86e20602060a0612061a062a0632063affff0652065a0662066a067a0682068a069206a206aa06b206ba06ca06d206da06e21022603f10"
+    + "22";
+const PLANES_OF_RUNS: string = "3016c028ffc0705e83a8cdf2173c1116b51116b51116b5f08094a8bcd0e4f800dfcbb7a38f7b6790533fba844e181d5389818181f0402c"
+    + "18040f2337425f73879bafc3d790ebffecd8c4b09c8874818181169528ff95700bd6fd98a74269117096b136e136b1961170b136e136b1"
+    + "963e117036e136b1963ea9164928004970b092a3f1873a1b161f2f001f161f2f001f161f2f001f072f820081818116c02fffc081818116"
+    + "e02f00e081818116a02ffda0818181";
+const PLAIN_PLANES: string = "20c0c0c0c0c0c0c0ffc0c0c0c0c0c0c0c0c05e83a8cdf2173cc0c0c0c0c0c0c0ffc0c0c0c0c0c0c0c0c003284d7297bce1c0c0c0c0c0c0"
+    + "c0ffc0c0c0c0c0c0c0c0c0a8cdf2173c6186c0c0c0c0c0c0c0ffc0c0c0c0c0c0c0c0c04d7297bce1062b000a141e28323cff505a646e78"
+    + "828c96a0aab4bec8d2dce6000a141e28323cff505a646e78828c96a0aab4bec8d2dce6000a141e28323cff505a646e78828c96a0aab4be"
+    + "c8d2dce6000a141e28323cff505a646e78828c96a0aab4bec8d2dce6202020202020202020202020202020202020202020202020202020"
+    + "20202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020"
+    + "202020202020202020202020202095959595959595ff9595959595959595950bd6fd98a7426995959595959595ff959595959595959595"
+    + "567d1827c2e9b495959595959595ff959595959595959595fd98a7426934d395959595959595ff9595959595959595951827c2e9b4537e"
+    + "70707070707070ff7070707070707070707070707070707060606060606060ff6060606060606060606060606060606050505050505050"
+    + "ff5050505050505050505050505050505040404040404040ff404040404040404040404040404040404040404040404040404040404040"
+    + "40404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040"
+    + "404040404040404040404040404040404040404040404040404040c0c0c0c0c0c0c0ffc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+    + "c0c0c0ffc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0ffc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0ffc0c0c0"
+    + "c0c0c0c0c0c0c0c0c0c0c0c0c030303030303030ff3030303030303030303030303030303030303030303030ff30303030303030303030"
+    + "30303030303030303030303030ff3030303030303030303030303030303030303030303030ff3030303030303030303030303030303080"
+    + "80808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080"
+    + "8080808080808080808080808080808080808080808080808080808080808080808080808080808000";
+
+func repeated(byte: int, count: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..count) {
+        out.push(byte);
+    }
+    return out;
+}
+
+func test_utf16(): void {
+    expectEq(toHex(utf16("aé€😀")), "6100e900ac203dd800de", "one unit and two");
+}
+
+func test_ntlm_v2_example(): void {
+    # MS-NLMP section 4.2.4
+    let key = passwordKey("User", "Domain", "Password");
+    expectEq(toHex(key), "0c868a403bfd7a93a3001ef22ef02e3f", "NTOWFv2");
+    let info = fromHex("02000c0044006f006d00610069006e0001000c005300650072007600650072000000 0000".replace(" ", ""));
+    let (response, baseKey) = proveV2(key, fromHex("0123456789abcdef"), repeated(0xaa, 8), repeated(0, 8), info);
+    expectEq(toHex(response.slice(0, 16)), "68cd0ab851e51c96aabc927bebef6a1c", "NTProofStr");
+    expectEq(toHex(baseKey), "8de40ccadbc14a82f15cb0ad0de95ca3", "SessionBaseKey");
+}
+
+func test_der(): void {
+    let message = element(0x30, field(0, integer(6)) + field(4, integer(0xc000006d)));
+    expectEq(toHex(message), "300ea003020106a407020500c000006d", "encoded");
+    match fieldOf(find(message, 0).content, 4) {
+        Some(value) => {
+            expectEq(numberOf(value), 0xc000006d, "found again");
+        },
+        None => {
+            expect(false, "the field is there");
+        },
+    }
+    expectEq(find(element(4, repeated(7, 300)), 0).content.len(), 300, "a two-byte length");
+}
+
+## The picture that was compressed: flat areas, a gradient crossed by a white line, and noise.
+func pictureAt(x: int, y: int): int {
+    if (y < 4) {
+        return 0x204080;
+    }
+    if (x == 7) {
+        return 0xffffff;
+    }
+    if (y < 8) {
+        return ((x * 10) << 16) | ((y * 16) << 8) | 0x30;
+    }
+    let v = if (x > 16) { (x * 37 + y * 91) & 255 } else { 0xc0 };
+    return (v << 16) | ((v ^ 0x55) << 8) | 0xc0;
+}
+
+## Checks a decoded picture, whose rows come from the bottom up.
+func expectPicture(pixels: list[int], depth: int): void {
+    expectEq(pixels.len(), WIDTH * HEIGHT, "every pixel");
+    for (y in 0..HEIGHT) {
+        for (x in 0..WIDTH) {
+            let colour = pictureAt(x, HEIGHT - 1 - y);
+            let r = colour >> 16;
+            let g = (colour >> 8) & 255;
+            let b = colour & 255;
+            var right = colour;
+            if (depth == 16) {
+                right = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+            } else if (depth == 15) {
+                right = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+            }
+            expectEq(pixels[y * WIDTH + x], right, i"{$ depth $} bits, {$ x $}, {$ y $}");
+        }
+    }
+}
+
+func test_interleaved_rle(): void {
+    expectPicture(unpackRle(fromHex(PACKED_15), WIDTH, HEIGHT, 15), 15);
+    expectPicture(unpackRle(fromHex(PACKED_16), WIDTH, HEIGHT, 16), 16);
+}
+
+func test_interleaved_rle_24(): void {
+    # a run of four of one colour; then, as above for two, a white one and a black one
+    let pixels = unpackRle([0x64, 0x33, 0x22, 0x11, 0x02, 0xfd, 0xfe], 4, 2, 24);
+    expectEq(pixels.to_string(), "[1122867, 1122867, 1122867, 1122867, 1122867, 1122867, 16777215, 0]", "24 bits");
+}
+
+func test_planar(): void {
+    expectPicture(unpackPlanar(fromHex(PLANES_OF_RUNS), WIDTH, HEIGHT), 32);
+    expectPicture(unpackPlanar(fromHex(PLAIN_PLANES), WIDTH, HEIGHT), 32);
+}
+
+func test_broken_pictures_are_refused(): void {
+    let half = fromHex(PLANES_OF_RUNS).slice(0, 60);
+    expectThrows(func(): void {
+        unpackPlanar(half, WIDTH, HEIGHT);
+    }, "cut short");
+    # a run of 0xffff pixels in a picture of four
+    expectThrows(func(): void {
+        unpackRle([0xf0, 0xff, 0xff], 2, 2, 16);
+    }, "larger than the picture");
+}
+
+func test_plain_rows_are_padded(): void {
+    let pixels = unpackPlain([1, 0, 2, 0, 3, 0, 9, 9, 4, 0, 5, 0, 6, 0, 9, 9], 3, 2, 16);
+    expectEq(pixels.to_string(), "[1, 2, 3, 4, 5, 6]", "the filling is skipped");
+}
+
+func test_colours_stretch(): void {
+    expectEq(toPixel(0xffff, 16), 0xffffffff, "white stays white");
+    expectEq(toPixel(0x7fff, 15), 0xffffffff, "in 15 bits too");
+    expectEq(toPixel(0xf800, 16), 0xffff0000, "red");
+}
+
+func test_scan_codes(): void {
+    expectEq(scanCodeOf(65), 0x1e, "A");
+    expectEq(scanCodeOf(13), 0x1c, "Enter");
+    expectEq(scanCodeOf(256), EXTENDED + 0x4b, "the left arrow");
+    expectEq(scanCodeOf(272 + 11), 0x58, "F12");
+    expectEq(scanCodeOf(271), 0, "no key");
+    expect(typesAsUs(49, 33, true), "Shift+1 is !");
+    expect(not typesAsUs(49, 34, true), "but not on every layout");
+}

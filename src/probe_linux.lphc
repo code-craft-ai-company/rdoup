@@ -2,21 +2,23 @@
 
 # probe: connects without a window, waits for the picture to settle and writes it to a file.
 #
-#     probe HOST PORT USER PASSWORD PICTURE.ppm
+#     probe ADDRESS PASSWORD PICTURE.ppm
+#     probe rdp://alex@10.0.0.7 secret desktop.ppm
 #
 # It checks the protocol against a real server on a machine with no display, and is the shortest complete example of
 # a session: a link, a protocol, and a loop that moves bytes between them.
 
 from io.fs import (writeBytes);
 from system.time import (monotonicNs, sleepNs);
+from app.address import (parseAddress);
 from app.connection import (Connection);
+from app.sessions import (openSession);
 from base.framebuffer import (Framebuffer);
-from base.session import (Login, Phase, Key);
+from base.session import (Login, Phase);
 from base.wire import (utf8);
 from link.posix import (posixRandom);
 from link.linux import (linuxCalls);
 from link.tcp import (TcpLink);
-from vnc.session import (VncSession);
 
 const MILLISECOND: int = 1000000;
 const QUIET: int = 1500;
@@ -38,14 +40,28 @@ func toPpm(screen: Framebuffer): list[int] {
 
 safe func main(): int {
     let args = runtime.args();
-    if (args.len() < 5) {
-        print("usage: probe HOST PORT USER PASSWORD PICTURE.ppm");
+    if (args.len() < 3) {
+        println("usage: probe ADDRESS PASSWORD PICTURE.ppm");
         return 2;
     }
-    let login = Login(user = args[2], domain = "", password = args[3]);
-    let session = VncSession(login, posixRandom);
-    let link = TcpLink(linuxCalls(runtime.net()), args[0], args[1].to_int());
-    let connection = Connection(session, link);
+    match parseAddress(args[0]) {
+        Ok(address) => {
+            let login = Login(user = address.user, domain = address.domain, password = args[1]);
+            let session = openSession(address.protocol, login, posixRandom, 1024, 768);
+            let link = TcpLink(linuxCalls(runtime.net()), address.host, address.port);
+            return watch(Connection(session, link), args[2]);
+        },
+        Err(problem) => {
+            println(problem);
+            return 2;
+        },
+    }
+}
+
+## Runs a connection until its screen has been still for a while, and saves the screen.
+safe func watch(running: Connection, path: string): int {
+    let connection = running;
+    let session = connection.session;
 
     let started = monotonicNs();
     var lastNews = started;
@@ -57,11 +73,11 @@ safe func main(): int {
         }
         match connection.phase() {
             Phase.Closed(reason) => {
-                print(i"closed: {$ reason $}");
+                println(i"closed: {$ reason $}");
                 return 1;
             },
             Phase.AskTrust(fingerprint) => {
-                print(i"certificate: {$ fingerprint $}");
+                println(i"certificate: {$ fingerprint $}");
                 session.trust(true);
             },
             Phase.Running => {
@@ -71,7 +87,7 @@ safe func main(): int {
             },
             Phase.Opening(step) => {
                 if (now - started > GIVE_UP * MILLISECOND) {
-                    print(i"gave up while {$ step $}");
+                    println(i"gave up while {$ step $}");
                     return 1;
                 }
             },
@@ -81,8 +97,8 @@ safe func main(): int {
         }
     }
     let screen = session.screen();
-    writeBytes(args[4], bytesFromInts(toPpm(screen)));
-    print(i"{$ session.title() $}: {$ screen.width() $}x{$ screen.height() $} written to {$ args[4] $}");
+    writeBytes(path, bytesFromInts(toPpm(screen)));
+    println(i"{$ session.title() $}: {$ screen.width() $}x{$ screen.height() $} written to {$ path $}");
     connection.close();
     return 0;
 }

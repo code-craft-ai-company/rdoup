@@ -1,0 +1,67 @@
+@mode(host.scripted)
+
+# TLS's parts against published vectors and against `loup.crypto`.
+
+from debug.assert import (expect, expectEq);
+from base.wire import (toHex, fromHex, utf8);
+from loup.crypto.aead.aesgcm import (aesgcmSeal);
+from tls.gcm import (Gcm);
+from tls.client import (prf);
+
+func counting(count: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..count) {
+        out.push((i * 13 + 5) & 255);
+    }
+    return out;
+}
+
+func test_gcm_nist_case_4(): void {
+    let gcm = Gcm(fromHex("feffe9928665731c6d6a8f9467308308"));
+    let plain = fromHex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+    let extra = fromHex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    let closed = gcm.seal(fromHex("cafebabefacedbaddecaf888"), extra, plain);
+    expectEq(toHex(closed), "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47", "GCM test case 4");
+}
+
+func test_gcm_agrees_with_the_library(): void {
+    for (size in [16, 32]) {
+        let key = counting(size);
+        let gcm = Gcm(key);
+        for (length in [0, 1, 15, 16, 17, 100]) {
+            let nonce = counting(12);
+            let extra = counting(13);
+            let plain = counting(length);
+            let closed = gcm.seal(nonce, extra, plain);
+            expectEq(toHex(closed), toHex(aesgcmSeal(key, nonce, extra, plain)), i"{$ size $} byte key, {$ length $} bytes");
+            match gcm.open(nonce, extra, closed, 0, closed.len()) {
+                Some(opened) => {
+                    expectEq(toHex(opened), toHex(plain), "opens again");
+                },
+                None => {
+                    expect(false, "its own tag is right");
+                },
+            }
+        }
+    }
+}
+
+func test_gcm_refuses_a_changed_message(): void {
+    let gcm = Gcm(counting(16));
+    var closed = gcm.seal(counting(12), [], counting(40));
+    closed[3] = closed[3] ^ 1;
+    match gcm.open(counting(12), [], closed, 0, closed.len()) {
+        Some(opened) => {
+            expect(false, "a changed message must not open");
+        },
+        None => {},
+    }
+}
+
+func test_prf_sha256(): void {
+    # the test vector its authors circulated on the TLS working group's list
+    let secret = fromHex("9bbe436ba940f017b17652849a71db35");
+    let seed = fromHex("a0ba9f936cda311827a6f796ffd5198c");
+    let out = prf(false, secret, "test label", seed, 32);
+    expectEq(toHex(out), "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a", "P_SHA256");
+}

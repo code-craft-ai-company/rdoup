@@ -1,0 +1,61 @@
+@mode(host.native)
+
+# RDOUP on Windows: a Win32 window.
+#
+#     rdoup [ADDRESS]
+#
+# Here the loop takes its state, the controls included, for each run and gives it back; compare `main_linux.lphc`,
+# where it borrows them.
+
+from loup.ui.error import (UiError);
+from loup.ui.backend.contract import (Platform);
+from loup.ui.backend.win32.backend import (WinConfig, WinLoop, winAcquire, winBackend, winClose, winCloseSeen, winOpen, winPorts,
+    winRun, winRunResult);
+from loup.ui.text.atlas_bundled import (bundledFacePort);
+from app.app import (FRAMES_PER_TURN, Host, openApp);
+from link.windows import (windowsCalls, windowsRandom);
+
+const WIDTH: int = 1024;
+const HEIGHT: int = 720;
+## In place of a time to stop at: never.
+const NO_END: int = -1;
+
+safe func run(address: string): Result[void, UiError] {
+    let system = winAcquire()?;
+    winOpen(system, WinConfig(width = WIDTH, height = HEIGHT, title = "RDOUP"))?;
+    let host = Host(
+        sockets = windowsCalls(runtime.net()),
+        random = windowsRandom,
+        store = winBackend().surface.storeSpan,
+        platform = Platform.Windows,
+        folder = runtime.env("APPDATA").unwrap_or(".") + "/RDOUP"
+    );
+    unique var state = WinLoop();
+    let app = openApp(edits: state.ui, winPorts(Some(bundledFacePort())), host, address)?;
+    while (not winCloseSeen()) {
+        app.between(edits: state.ui)?;
+        state.client = app.client();
+        let steps = match state.client {
+            Some(frames) => FRAMES_PER_TURN,
+            None => 1,
+        };
+        state = winRun(takes: state, steps, true, NO_END);
+        winRunResult(state)?;
+    }
+    app.disconnect();
+    winClose();
+    return Ok(());
+}
+
+safe func main(): int {
+    let args = runtime.args();
+    match run(if (args.len() > 0) { args[0] } else { "" }) {
+        Ok(_) => {
+            return 0;
+        },
+        Err(problem) => {
+            println("rdoup: the window could not be opened");
+            return 1;
+        },
+    }
+}

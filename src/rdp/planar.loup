@@ -1,0 +1,93 @@
+@mode(host.dual)
+
+# rdp.planar: the "RDP 6.0" bitmap compression of 32-bit screens (MS-RDPEGDI 2.2.2.5.1).
+#
+# Red, green and blue are kept apart, a plane each, because a plane alone is smoother than the picture. Every row but
+# the first holds differences from the row above, and equal neighbours are run together. Rows come from the bottom up.
+
+from base.wire import (ProtocolError);
+
+## Bits of the first byte: how much colour was thrown away, and how the planes are kept.
+const COLOUR_LOSS: int = 0x07;
+const SUBSAMPLED: int = 0x08;
+const RUNS: int = 0x10;
+const NO_ALPHA: int = 0x20;
+
+func byteAt(data: list[int], at: int): int {
+    if (at >= data.len()) {
+        throw ProtocolError("a compressed picture was cut short");
+    }
+    return data[at];
+}
+
+## Reads a plane of runs at `start`: its values, and where the next plane is.
+func readPlane(data: list[int], start: int, width: int, height: int): tuple[list[int], int] {
+    var out: list[int] = [];
+    var at = start;
+    for (y in 0..height) {
+        let rowEnd = (y + 1) * width;
+        var last = 0;
+        while (out.len() < rowEnd) {
+            # a segment: some values as they are, then the last of them repeated
+            let control = byteAt(data, at);
+            at = at + 1;
+            var run = control & 15;
+            var raw = control >> 4;
+            if (run == 1) {
+                run = raw + 16;
+                raw = 0;
+            } else if (run == 2) {
+                run = raw + 32;
+                raw = 0;
+            }
+            if (run + raw == 0 or out.len() + run + raw > rowEnd) {
+                throw ProtocolError("a compressed picture has an impossible run");
+            }
+            for (i in 0..raw + run) {
+                if (i < raw) {
+                    last = byteAt(data, at);
+                    at = at + 1;
+                    if (y > 0) {
+                        # a difference: the lowest bit is its sign
+                        last = if ((last & 1) == 1) { 0 - (last >> 1) - 1 } else { last >> 1 };
+                    }
+                }
+                out.push(if (y == 0) { last } else { (out[out.len() - width] + last) & 255 });
+            }
+        }
+    }
+    return (out, at);
+}
+
+## The pixels of a compressed bitmap, `width` by `height`, as 0xRRGGBB: the bottom row first.
+pub func unpackPlanar(data: list[int], width: int, height: int): list[int] {
+    let format = byteAt(data, 0);
+    if ((format & (COLOUR_LOSS | SUBSAMPLED)) != 0) {
+        throw ProtocolError("the server compresses colour in a way that was not offered");
+    }
+    let size = width * height;
+    var at = 1;
+    var planes: list[list[int]] = [];
+    let first = if ((format & NO_ALPHA) != 0) { 1 } else { 0 };
+    for (plane in first..4) {
+        if ((format & RUNS) != 0) {
+            let (values, next) = readPlane(data, at, width, height);
+            planes.push(values);
+            at = next;
+        } else {
+            if (at + size > data.len()) {
+                throw ProtocolError("a compressed picture was cut short");
+            }
+            planes.push(data.slice(at, at + size));
+            at = at + size;
+        }
+    }
+    let red = planes[1 - first];
+    let green = planes[2 - first];
+    let blue = planes[3 - first];
+    var out: list[int] = [];
+    for (i in 0..size) {
+        out.push((red[i] << 16) | (green[i] << 8) | blue[i]);
+    }
+    return out;
+}
