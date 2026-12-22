@@ -94,3 +94,8 @@ bytes to send, so that a test can play the server, and `app.connection` can join
 
 Not there yet: sound, copying files and pictures, several monitors, the server's pointer shapes in Remote Desktop, TLS 1.3,
 and Remote Desktop licences (a Windows server with the Remote Desktop Services role may ask for one).
+
+## Licence
+
+RDOUP is under the [MIT licence](LICENSE). The Loup toolchain and its packages, which RDOUP is built with, have a licence of
+their own.
