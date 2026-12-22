@@ -1,0 +1,90 @@
+@mode(host.native)
+
+# app.connection: joins a protocol session to a network link.
+
+from base.session import (RemoteSession, Phase);
+from link.tcp import (TcpLink, LinkState);
+
+## At most this many reads a turn, so a fast server cannot keep the window from drawing.
+const READS_PER_TURN: int = 16;
+
+pub class Connection {
+    pub let session: RemoteSession;
+    let link: TcpLink;
+    ## Bytes the network has not taken yet.
+    var unsent: list[int] = [];
+    ## Why the link ended, once it has.
+    var ended: Option[string] = None;
+
+    new(session: RemoteSession, link: TcpLink) {
+        this.session = session;
+        this.link = link;
+    }
+
+    ## Where things stand: the session's phase, unless the network failed under it.
+    pub func phase(): Phase {
+        match this.session.phase() {
+            Phase.Closed(reason) => {
+                return Phase.Closed(reason = reason);
+            },
+            other => {
+                return match this.ended {
+                    Some(reason) => Phase.Closed(reason = reason),
+                    None => other,
+                };
+            },
+        }
+    }
+
+    ## Moves waiting bytes both ways, without blocking. True when something arrived.
+    pub modifier func turn(): bool {
+        var busy = false;
+        safe {
+            match this.link.state() {
+                LinkState.Closed(reason) => {
+                    this.ended = Some(reason);
+                    return false;
+                },
+                LinkState.Connecting => {
+                    return false;
+                },
+                LinkState.Open => {},
+            }
+            for (i in 0..READS_PER_TURN) {
+                let data = this.link.read();
+                if (data.len() == 0) {
+                    break;
+                }
+                busy = true;
+                this.session.receive(data);
+            }
+        }
+        this.flush();
+        return busy;
+    }
+
+    ## Sends what the session wants sent, as far as the network takes it.
+    pub modifier func flush(): void {
+        let fresh = this.session.takeOutput();
+        if (fresh.len() > 0) {
+            this.unsent = this.unsent + fresh;
+        }
+        while (this.unsent.len() > 0) {
+            var sent = 0;
+            safe {
+                sent = this.link.write(this.unsent);
+            }
+            if (sent == 0) {
+                return;
+            }
+            this.unsent = this.unsent.slice(sent, this.unsent.len());
+        }
+    }
+
+    pub modifier func close(): void {
+        safe {
+            this.link.close();
+        }
+        this.ended = Some("closed");
+    }
+}

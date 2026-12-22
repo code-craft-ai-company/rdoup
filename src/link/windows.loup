@@ -1,0 +1,162 @@
+@mode(host.native)
+
+# link.windows: the socket calls over Winsock 2.
+#
+# Winsock keeps the names of BSD sockets but not the habits: it must be started, a socket is a pointer-sized handle,
+# errors come from `WSAGetLastError`, and `long` is 32 bits.
+
+from link.calls import (SocketCalls, WOULD_WAIT, BROKEN);
+from loup.ui.backend.native.mem import (nativeSize, zero, ld8, ldi32, st32, st64);
+
+extern native "ws2_32" func WSAStartup(version: uint16, data: int): int32;
+extern native "ws2_32" func WSAGetLastError(): int32;
+extern native "ws2_32" func WSAPoll(fds: int, count: uint32, timeout: int32): int32;
+extern native "ws2_32" func ioctlsocket(socket: int, command: int32, value: int): int32;
+extern native "ws2_32" func closesocket(socket: int): int32;
+@symbol("getaddrinfo") extern native "ws2_32" func w_getaddrinfo(host: string, port: string, hints: int, out: int): int32;
+@symbol("freeaddrinfo") extern native "ws2_32" func w_freeaddrinfo(list: int): void;
+@symbol("socket") extern native "ws2_32" func w_socket(family: int32, kind: int32, protocol: int32): int;
+@symbol("connect") extern native "ws2_32" func w_connect(socket: int, address: int, length: int32): int32;
+@symbol("getsockopt") extern native "ws2_32" func w_getsockopt(socket: int, level: int32, name: int32, value: int, length: int): int32;
+@symbol("setsockopt") extern native "ws2_32" func w_setsockopt(socket: int, level: int32, name: int32, value: int, length: int32): int32;
+@symbol("recv") extern native "ws2_32" func w_recv(socket: int, memory: int, size: int32, flags: int32): int32;
+@symbol("send") extern native "ws2_32" func w_send(socket: int, memory: int, size: int32, flags: int32): int32;
+extern native "bcrypt" func BCryptGenRandom(algorithm: int, memory: int, size: uint32, flags: uint32): int32;
+@symbol("malloc") extern native "c" func c_malloc(size: int): int;
+@symbol("free") extern native "c" func c_free(memory: int): void;
+
+const VERSION_2_2: int = 0x0202;
+const WSADATA_SIZE: int = 408;
+const STREAM: int = 1;
+const TCP: int = 6;
+const TCP_NODELAY: int = 1;
+const SOL_SOCKET: int = 0xffff;
+const SO_ERROR: int = 0x1007;
+const FIONBIO: int = -2147195266;
+const POLL_WRITE: int = 0x10;
+const WOULD_BLOCK: int = 10035;
+const USE_SYSTEM_GENERATOR: int = 2;
+
+func allocate(size: int): int {
+    let memory = c_malloc(nativeSize(size));
+    if (memory == 0) {
+        throw IoError("out of memory");
+    }
+    zero(memory, nativeSize(size));
+    return memory;
+}
+
+func release(memory: int): void {
+    c_free(memory);
+}
+
+func resolve(host: string, port: string): int {
+    let hints = allocate(48);
+    let out = allocate(8);
+    st32(hints + 8, STREAM);
+    let failed = w_getaddrinfo(host, port, hints, out) as int;
+    let list = if (failed == 0) { Volatile[int].at(out).read() } else { 0 };
+    release(hints);
+    release(out);
+    return list;
+}
+
+func freeAddresses(list: int): void {
+    if (list != 0) {
+        w_freeaddrinfo(list);
+    }
+}
+
+func openSocket(family: int): int {
+    let socket = w_socket(family as int32, STREAM as int32, TCP as int32);
+    if (socket < 0) {
+        return socket;
+    }
+    let one = allocate(8);
+    st32(one, 1);
+    ioctlsocket(socket, FIONBIO as int32, one);
+    w_setsockopt(socket, TCP as int32, TCP_NODELAY as int32, one, 4 as int32);
+    release(one);
+    return socket;
+}
+
+func connect(socket: int, address: int, length: int): bool {
+    return (w_connect(socket, address, length as int32) as int) == 0 or (WSAGetLastError() as int) == WOULD_BLOCK;
+}
+
+func connected(socket: int): int {
+    # WSAPOLLFD: the 8-byte socket, then the events wanted (16 bits) and the events found (16 bits)
+    let entry = allocate(16);
+    st64(entry, socket);
+    st32(entry + 8, POLL_WRITE);
+    let ready = WSAPoll(entry, 1 as uint32, 0 as int32) as int;
+    # the same block serves for the error code and its length
+    st64(entry, 0);
+    st32(entry + 8, 4);
+    var state = 0;
+    if (ready > 0) {
+        let failed = w_getsockopt(socket, SOL_SOCKET as int32, SO_ERROR as int32, entry, entry + 8) as int;
+        state = if (failed == 0 and ldi32(entry) == 0) { 1 } else { 2 };
+    }
+    release(entry);
+    return state;
+}
+
+func outcome(count: int): int {
+    if (count >= 0) {
+        return count;
+    }
+    return if ((WSAGetLastError() as int) == WOULD_BLOCK) { WOULD_WAIT } else { BROKEN };
+}
+
+func receive(socket: int, memory: int, size: int): int {
+    return outcome(w_recv(socket, memory, size as int32, 0 as int32) as int);
+}
+
+func send(socket: int, memory: int, size: int): int {
+    return outcome(w_send(socket, memory, size as int32, 0 as int32) as int);
+}
+
+func close(socket: int): void {
+    closesocket(socket);
+}
+
+## Starts Winsock and gives its socket calls, for the holder of the "net" permission: `windowsCalls(runtime.net())`.
+pub func windowsCalls(permission: NetCapability): SocketCalls {
+    let data = allocate(WSADATA_SIZE);
+    let failed = WSAStartup(VERSION_2_2 as uint16, data) as int;
+    release(data);
+    if (failed != 0) {
+        throw IoError(i"Windows sockets did not start (error {$ failed $})");
+    }
+    return SocketCalls(
+        resolve = resolve,
+        freeAddresses = freeAddresses,
+        addressOffset = 32,
+        socket = openSocket,
+        connect = connect,
+        connected = connected,
+        receive = receive,
+        send = send,
+        close = close,
+        allocate = allocate,
+        release = release
+    );
+}
+
+## `count` random bytes from the system, fit for keys.
+pub func windowsRandom(count: int): list[int] {
+    var out: list[int] = [];
+    let memory = allocate(count);
+    let failed = BCryptGenRandom(0, memory, count as uint32, USE_SYSTEM_GENERATOR as uint32) as int;
+    if (failed == 0) {
+        for (i in 0..count) {
+            out.push(ld8(memory + i));
+        }
+    }
+    release(memory);
+    if (failed != 0) {
+        throw IoError("the system gave no random bytes");
+    }
+    return out;
+}

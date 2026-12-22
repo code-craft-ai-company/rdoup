@@ -1,0 +1,174 @@
+@mode(host.native)
+
+# link.tcp: a TCP connection that never makes the window wait.
+#
+# The window draws 60 times a second and asks the connection for news each time, so nothing here blocks once the
+# host's name is resolved. A host often has several addresses (IPv6 and IPv4): they are tried in turn.
+
+from link.calls import (SocketCalls, WOULD_WAIT);
+from loup.ui.backend.native.mem import (ld64, ldi32, ld32, st64);
+
+pub enum LinkState {
+    Connecting,
+    Open,
+    Closed(reason: string),
+}
+
+const BUFFER: int = 65536;
+const NO_SOCKET: int = -1;
+
+pub class TcpLink {
+    let calls: SocketCalls;
+    let host: string;
+    let memory: int;
+    var socket: int = NO_SOCKET;
+    ## The list the system answered, and the entry to try next.
+    var addresses: int = 0;
+    var nextAddress: int = 0;
+    var current: LinkState = LinkState.Connecting;
+
+    ## Looks `host` up and starts to connect. A failure shows in `state`.
+    new(calls: SocketCalls, host: string, port: int) {
+        this.calls = calls;
+        this.host = host;
+        let allocate = calls.allocate;
+        this.memory = allocate(BUFFER);
+        let resolve = calls.resolve;
+        this.addresses = resolve(host, port.to_string());
+        this.nextAddress = this.addresses;
+        if (this.addresses == 0) {
+            this.current = LinkState.Closed(reason = i"no computer named {$ host $} was found");
+        } else {
+            safe {
+                this.tryNext();
+            }
+        }
+    }
+
+    ## The connection now. Call it regularly: it is also what moves a connection attempt along.
+    pub modifier func state(): LinkState {
+        match this.current {
+            LinkState.Connecting => {
+                let connected = this.calls.connected;
+                let progress = connected(this.socket);
+                if (progress == 1) {
+                    this.current = LinkState.Open;
+                } else if (progress == 2) {
+                    this.dropSocket();
+                    this.tryNext();
+                }
+            },
+            _ => {},
+        }
+        return this.current;
+    }
+
+    modifier func tryNext(): void {
+        while (this.nextAddress != 0) {
+            # struct addrinfo: flags, family, type, protocol (32 bits each), the address's length, then pointers;
+            # `ai_next` is the last of them
+            let entry = this.nextAddress;
+            this.nextAddress = ld64(entry + 40);
+            let family = ldi32(entry + 4);
+            let open = this.calls.socket;
+            let socket = open(family);
+            if (socket >= 0) {
+                let connect = this.calls.connect;
+                this.socket = socket;
+                if (connect(socket, ld64(entry + this.calls.addressOffset), ld32(entry + 16))) {
+                    return;
+                }
+                this.dropSocket();
+            }
+        }
+        this.fail(i"{$ this.host $} did not answer");
+    }
+
+    modifier func dropSocket(): void {
+        if (this.socket != NO_SOCKET) {
+            let close = this.calls.close;
+            close(this.socket);
+            this.socket = NO_SOCKET;
+        }
+    }
+
+    modifier func fail(reason: string): void {
+        this.dropSocket();
+        this.current = LinkState.Closed(reason = reason);
+    }
+
+    ## Whether bytes can be sent and received.
+    func isOpen(): bool {
+        return match this.current {
+            LinkState.Open => true,
+            _ => false,
+        };
+    }
+
+    ## The bytes that have arrived, at most one buffer of them; none when there is no news.
+    pub modifier func read(): list[int] {
+        var out: list[int] = [];
+        if (not this.isOpen()) {
+            return out;
+        }
+        let receive = this.calls.receive;
+        let count = receive(this.socket, this.memory, BUFFER);
+        if (count == 0) {
+            this.fail("the remote computer ended the connection");
+        } else if (count != WOULD_WAIT and count < 0) {
+            this.fail("the connection was lost");
+        }
+        var i = 0;
+        while (i < count) {
+            # memory is read a word at a time, eight bytes, the lowest first
+            let word = ld64(this.memory + i);
+            var k = 0;
+            while (k < 8 and i < count) {
+                out.push((word >> (8 * k)) & 255);
+                k = k + 1;
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    ## Sends the start of `data`; the number of bytes the system took.
+    pub modifier func write(data: list[int]): int {
+        if (not this.isOpen() or data.len() == 0) {
+            return 0;
+        }
+        let size = if (data.len() < BUFFER) { data.len() } else { BUFFER };
+        var i = 0;
+        while (i < size) {
+            var word = 0;
+            for (k in 0..8) {
+                if (i + k < size) {
+                    word = word | (data[i + k] << (8 * k));
+                }
+            }
+            st64(this.memory + i, word);
+            i = i + 8;
+        }
+        let send = this.calls.send;
+        let count = send(this.socket, this.memory, size);
+        if (count >= 0) {
+            return count;
+        }
+        if (count != WOULD_WAIT) {
+            this.fail("the connection was lost");
+        }
+        return 0;
+    }
+
+    ## Ends the connection and gives its memory back. The link must not be used again.
+    pub modifier func close(): void {
+        this.dropSocket();
+        let freeAddresses = this.calls.freeAddresses;
+        freeAddresses(this.addresses);
+        this.addresses = 0;
+        this.nextAddress = 0;
+        let release = this.calls.release;
+        release(this.memory);
+        this.current = LinkState.Closed(reason = "closed");
+    }
+}

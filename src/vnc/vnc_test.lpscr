@@ -1,0 +1,190 @@
+@mode(host.scripted)
+
+# The VNC session against a scripted server: each test plays the server's side of RFC 6143 byte by byte.
+
+from debug.assert import (expect, expectEq);
+from base.framebuffer import (rgb);
+from base.inflate import (Inflater);
+from base.session import (Phase, Login, Key, LEFT_BUTTON, RIGHT_BUTTON);
+from base.wire import (toHex, fromHex, utf8);
+from legacy.md5 import (md5);
+from loup.crypto.cipher.aes import (keyExpansion, aesNumRounds, aesDecryptBlock);
+from loup.crypto.math.uint import (fromBytesBE, toBytesBE);
+from loup.crypto.math.modular import (modExp);
+from vnc.auth import (vncResponse, AppleOffer, appleResponse);
+from vnc.keysym import (keysymOf);
+from vnc.session import (VncSession);
+
+func fixedRandom(n: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..n) {
+        out.push((i * 7 + 3) & 255);
+    }
+    return out;
+}
+
+func describe(phase: Phase): string {
+    return match phase {
+        Phase.Opening(step) => i"opening: {$ step $}",
+        Phase.Running => "running",
+        Phase.AskTrust(print) => i"trust: {$ print $}",
+        Phase.Closed(reason) => i"closed: {$ reason $}",
+    };
+}
+
+## Gives the session `hex` and returns what it answers, as hexadecimal.
+func exchange(edits s: VncSession, hex: string): string {
+    safe {
+        s.receive(fromHex(hex));
+        return toHex(s.takeOutput());
+    }
+}
+
+## A 4 x 2 screen named "pi", signed in without a password.
+func opened(): VncSession {
+    let s = VncSession(Login(), fixedRandom);
+    exchange(edits: s, toHex(utf8("RFB 003.008\n")));
+    exchange(edits: s, "01 01");
+    exchange(edits: s, "00000000");
+    exchange(edits: s, "0004 0002 20180001 00ff00ff00ff 100800 000000 00000002 7069");
+    return s;
+}
+
+func test_opening_without_password(): void {
+    let s = VncSession(Login(), fixedRandom);
+    expectEq(exchange(edits: s, toHex(utf8("RFB 003.008\n"))), toHex(utf8("RFB 003.008\n")), "version");
+    expectEq(exchange(edits: s, "02 0201"), "01", "no authentication is chosen when it is offered");
+    expectEq(exchange(edits: s, "00000000"), "01", "ClientInit shares the desktop");
+    let hello = exchange(edits: s, "0004 0002 20180001 00ff00ff00ff 100800 000000 00000002 7069");
+    expect(hello.endsWith("03000000000000040002"), "it ends by asking for the whole 4 x 2 screen");
+    expectEq(s.title(), "pi", "desktop name");
+    expectEq(describe(s.phase()), "running", "phase");
+}
+
+func test_messages_may_arrive_in_any_pieces(): void {
+    let s = VncSession(Login(), fixedRandom);
+    let all = utf8("RFB 003.008\n") + fromHex("01 01 00000000 0004 0002 20180001 00ff00ff00ff 100800 000000 00000002 7069");
+    for (b in all) {
+        safe {
+            s.receive([b]);
+        }
+    }
+    expectEq(describe(s.phase()), "running", "one byte at a time gives the same session");
+}
+
+func test_vnc_password_response(): void {
+    # the expected value is OpenSSL's: des-ecb under the bit-reversed password
+    let out = vncResponse("rdoup123", fromHex("000102030405060708090a0b0c0d0e0f"));
+    expectEq(toHex(out), "411741ad16c54eb3e70ed4cef39ca6a4", "response");
+}
+
+func test_apple_login_can_be_read_by_the_server(): void {
+    # a small prime (2^127 - 1) keeps the test quick; a Mac uses a much larger one
+    let prime = fromHex("7fffffffffffffffffffffffffffffff");
+    let serverSecret = fromBytesBE(fixedRandom(16));
+    let serverKey = toBytesBE(modExp(fromBytesBE([5]), serverSecret, fromBytesBE(prime)), 16);
+    let offer = AppleOffer(generator = [0, 5], prime = prime, serverKey = serverKey);
+    let answer = appleResponse(offer, "ann", "s3cret", fixedRandom);
+    expectEq(answer.len(), 144, "128 bytes of login and a 16-byte key");
+    let agreed = toBytesBE(modExp(fromBytesBE(answer.slice(128, 144)), serverSecret, fromBytesBE(prime)), 16);
+    let key = md5(agreed);
+    var plain: list[int] = [];
+    for (i in 0..8) {
+        plain = plain + aesDecryptBlock(keyExpansion(key), aesNumRounds(key), answer.slice(i * 16, i * 16 + 16));
+    }
+    expectEq(toHex(plain.slice(0, 4)), toHex(utf8("ann")) + "00", "user name");
+    expectEq(toHex(plain.slice(64, 71)), toHex(utf8("s3cret")) + "00", "password");
+}
+
+func test_refusal_shows_the_servers_reason(): void {
+    let s = VncSession(Login(password = "wrong"), fixedRandom);
+    exchange(edits: s, toHex(utf8("RFB 003.008\n")));
+    expectEq(exchange(edits: s, "01 02"), "02", "VNC authentication");
+    exchange(edits: s, "000102030405060708090a0b0c0d0e0f");
+    exchange(edits: s, "00000001 00000003 6e6f21");
+    expectEq(describe(s.phase()), "closed: the server refused: no!", "phase");
+}
+
+func test_raw_rectangle(): void {
+    let s = opened();
+    # one 2 x 1 rectangle at (1, 1): a red and a blue pixel
+    let next = exchange(edits: s, "00 00 0001 0001 0001 0002 0001 00000000 0000ff00 ff000000");
+    expectEq(s.screen().pixel(1, 1), rgb(255, 0, 0), "red");
+    expectEq(s.screen().pixel(2, 1), rgb(0, 0, 255), "blue");
+    expectEq(s.screen().pixel(0, 0), rgb(0, 0, 0), "untouched");
+    expectEq(next, "03010000000000040002", "it asks for the next changes");
+}
+
+func test_copy_rectangle_overlapping(): void {
+    let s = opened();
+    exchange(edits: s, "00 00 0001 0000 0000 0003 0001 00000000 01000000 02000000 03000000");
+    # move the three pixels one place right, over themselves
+    exchange(edits: s, "00 00 0001 0001 0000 0003 0001 00000001 0000 0000");
+    let got = [s.screen().pixel(x, 0) & 255 for x in [0, 1, 2, 3]];
+    expectEq(got, [1, 1, 2, 3], "blue values");
+}
+
+func test_zrle_stream_continues_between_rectangles(): void {
+    let s = opened();
+    # one solid 2 x 2 tile
+    exchange(edits: s, "00 00 0001 0000 0000 0002 0002 00000010 0000000c 789c62e4129103000000ffff");
+    expectEq(s.screen().pixel(1, 1), rgb(30, 20, 10), "solid");
+    # a 2-colour palette, one bit a pixel: 01 on the first row, 10 on the second
+    exchange(edits: s, "00 00 0001 0002 0000 0002 0002 00000010 0000000e 626260f80f840e0d00000000ffff");
+    expectEq(s.screen().pixel(2, 0), rgb(255, 0, 0), "index 0");
+    expectEq(s.screen().pixel(3, 0), rgb(0, 255, 0), "index 1");
+    expectEq(s.screen().pixel(2, 1), rgb(0, 255, 0), "second row");
+    # run lengths: 3 pixels of one colour, 5 of another, over the whole 4 x 2 screen
+    exchange(edits: s, "00 00 0001 0000 0000 0004 0002 00000010 0000000f 6a60646266e2e4e46401000000ffff");
+    expectEq(s.screen().pixel(2, 0), rgb(3, 2, 1), "end of the first run");
+    expectEq(s.screen().pixel(3, 0), rgb(9, 9, 9), "start of the second");
+    expectEq(describe(s.phase()), "running", "phase");
+}
+
+func test_inflate_refers_back_to_the_last_piece(): void {
+    let z = Inflater();
+    let text = utf8("the quick brown fox ".repeat(20));
+    safe {
+        let first = z.inflate(fromHex("78da2ac94855282ccd4cce56482aca2fcf5348cbaf502819151b303100000000ffff"), 400);
+        expectEq(first, text, "first piece");
+        let second = z.inflate(fromHex("1a151b5c620c8c4ccc2cac6cec1c9c5cdc3cbc7cfc028242c222a262e2129252d232b272f20a8a4aca2aaa6aea"
+            + "1a9a5ada3aba7afa068646c626a666e6169656d636b676f60e8e4ece2eae6eee1e9e5ede3ebe7efe018141c121"
+            + "a161e1119151d131b171f1098949c929a969e9199959d939b979f9058545c525a565e5159555d535b575f50d8d"
+            + "4dcd2dad6ded1d9d5ddd3dbd7dfd13264e9a3c65eab4e93366ce9a3d67eebcf90b162e5abc64e9b2e52b56ae5a"
+            + "bd66edbaf51b366edabc65ebb6ed3b76eedabd67efbefd070e1e3a7ce4e8b1e3274e9e3a7de6ecb9f3172e5eba"
+            + "7ce5eab5eb376edeba7de7eebdfb0f1e3e7afce4e9b3e72f5ebe7afde6edbbf71f3e7efafce5ebb7ef3f7efefa"
+            + "fde7efbfff00000000ffff"), 656);
+        expectEq(second.slice(0, 400), text, "second piece repeats the first");
+        expectEq(second.slice(400, 656).len(), 256, "then all byte values");
+        expectEq(second[655], 255, "the last");
+    }
+}
+
+func test_hostile_sizes_close_the_session(): void {
+    let s = VncSession(Login(), fixedRandom);
+    exchange(edits: s, toHex(utf8("RFB 003.008\n")) + "0101 00000000");
+    exchange(edits: s, "ffff ffff 20180001 00ff00ff00ff 100800 000000 00000000");
+    expect(describe(s.phase()).startsWith("closed: the server announced an impossible"), "a 65535 x 65535 screen");
+}
+
+func test_input_messages(): void {
+    let s = opened();
+    safe {
+        s.pointer(3, 1, LEFT_BUTTON | RIGHT_BUTTON);
+        expectEq(toHex(s.takeOutput()), "050500030001", "left is bit 0, right is bit 2");
+        s.pointer(3, 1, 0);
+        s.takeOutput();
+        s.wheel(2, 0, -1);
+        expectEq(toHex(s.takeOutput()), "051000020000" + "050000020000", "a notch down is a click of button 5");
+        s.key(Key(code = 65, glyph = 65), true);
+        expectEq(toHex(s.takeOutput()), "0401000000000041", "a capital A");
+    }
+}
+
+func test_keysyms(): void {
+    expectEq(keysymOf(Key(code = 13)), 0xff0d, "Enter");
+    expectEq(keysymOf(Key(code = 256)), 0xff51, "Left");
+    expectEq(keysymOf(Key(code = 272)), 0xffbe, "F1");
+    expectEq(keysymOf(Key(code = 67)), 0x63, "Ctrl+C sends an unshifted c");
+    expectEq(keysymOf(Key(code = 69, glyph = 0x20ac)), 0x010020ac, "the euro sign");
+}

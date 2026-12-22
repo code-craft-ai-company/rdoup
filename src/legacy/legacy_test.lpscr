@@ -1,0 +1,48 @@
+@mode(host.scripted)
+
+# The legacy algorithms against published test vectors.
+
+from debug.assert import (expectEq, expectThrows);
+from base.wire import (toHex, fromHex, utf8);
+from legacy.des import (desEncrypt);
+from legacy.md4 import (md4);
+from legacy.md5 import (md5, hmacMd5);
+from legacy.rc4 import (Rc4);
+
+func test_des_standard_vector(): void {
+    let out = desEncrypt(fromHex("133457799bbcdff1"), fromHex("0123456789abcdef"));
+    expectEq(toHex(out), "85e813540f0ab405", "the worked example of FIPS 46");
+}
+
+func test_des_refuses_part_blocks(): void {
+    expectThrows(func(): void {
+        desEncrypt(fromHex("133457799bbcdff1"), [1, 2, 3]);
+    }, "three bytes are not a block");
+}
+
+func test_md4_rfc1320(): void {
+    expectEq(toHex(md4([])), "31d6cfe0d16ae931b73c59d7e0c089c0", "empty");
+    expectEq(toHex(md4(utf8("abc"))), "a448017aaf21d8525fc10ae87aa6729d", "abc");
+    let long = "12345678901234567890123456789012345678901234567890123456789012345678901234567890";
+    expectEq(toHex(md4(utf8(long))), "e33b4ddc9c38f2199c3e7b164fcc0536", "two blocks");
+}
+
+func test_md5_rfc1321(): void {
+    expectEq(toHex(md5([])), "d41d8cd98f00b204e9800998ecf8427e", "empty");
+    expectEq(toHex(md5(utf8("message digest"))), "f96b697d7cb7938d525a2f31aaf161d0", "message digest");
+}
+
+func test_hmac_md5_rfc2202(): void {
+    expectEq(toHex(hmacMd5(utf8("Jefe"), utf8("what do ya want for nothing?"))), "750c783e6ab0b503eaa86e310a5db738", "case 2");
+}
+
+func test_rc4_known_stream(): void {
+    let cipher = Rc4(utf8("Key"));
+    var out: list[int] = [];
+    # in two parts: the stream must continue, not restart
+    safe {
+        out = cipher.apply(utf8("Plain"));
+        out = out + cipher.apply(utf8("text"));
+    }
+    expectEq(toHex(out), "bbf316e8d940af0ad3", "Key / Plaintext");
+}

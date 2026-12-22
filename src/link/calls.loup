@@ -1,0 +1,34 @@
+@mode(host.native)
+
+# link.calls: the socket calls an operating system gives RDOUP.
+#
+# Linux, macOS and Windows agree on what sockets do and disagree on the details: the numbers of the constants, how a
+# failure is reported, the layout of an address list. Each has a module that fills in this struct (`link.linux`,
+# `link.macos`, `link.windows`), and `link.tcp` is written once over it. No call here waits, except `resolve`.
+
+## `receive` found nothing to read yet; `send` found no room.
+pub const WOULD_WAIT: int = -1;
+## The connection is broken.
+pub const BROKEN: int = -2;
+
+pub struct SocketCalls {
+    ## Looks up a host name and port: the address of a C `struct addrinfo` list, or 0 when the name is unknown.
+    pub resolve: fn(string, string): int;
+    pub freeAddresses: fn(int): void;
+    ## Where `ai_addr` is in that struct; the one field whose place differs.
+    pub addressOffset: int;
+    ## A stream socket of an address family that never blocks; negative when none can be made.
+    pub socket: fn(int): int;
+    ## Starts to connect: true when it is under way (or done), false when it failed at once. (socket, address, length)
+    pub connect: fn(int, int, int): bool;
+    ## How a connection under way is doing: 0 still trying, 1 connected, 2 failed.
+    pub connected: fn(int): int;
+    ## Reads into memory: the count, 0 at the end of the stream, WOULD_WAIT or BROKEN. (socket, memory, size)
+    pub receive: fn(int, int, int): int;
+    ## Writes from memory: the count taken, WOULD_WAIT or BROKEN. (socket, memory, size)
+    pub send: fn(int, int, int): int;
+    pub close: fn(int): void;
+    ## Memory for the two calls above.
+    pub allocate: fn(int): int;
+    pub release: fn(int): void;
+}

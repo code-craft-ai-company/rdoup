@@ -1,0 +1,50 @@
+@mode(host.dual)
+
+# legacy.md4: MD4 (RFC 1320). Windows stores a password as the MD4 of its UTF-16 text, so NTLM starts here.
+#
+# MD4 is thoroughly broken; nothing but NTLM should call this.
+
+from legacy.pad import (padded, words, rotateLeft, add32, wordsToBytes);
+
+let TURNS: list[int] = [3, 7, 11, 19, 3, 5, 9, 13, 3, 9, 11, 15];
+let ORDER: list[int] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15
+];
+let CONSTANTS: list[int] = [0, 0x5a827999, 0x6ed9eba1];
+
+func mix(round: int, x: int, y: int, z: int): int {
+    if (round == 0) {
+        return (x & y) | ((x ^ 0xffffffff) & z);
+    }
+    if (round == 1) {
+        return (x & y) | (x & z) | (y & z);
+    }
+    return x ^ y ^ z;
+}
+
+## The 16-byte MD4 digest of `message`.
+pub func md4(message: list[int]): list[int] {
+    var state: list[int] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let data = padded(message);
+    var at = 0;
+    while (at < data.len()) {
+        let x = words(data, at);
+        var a = state[0];
+        var b = state[1];
+        var c = state[2];
+        var d = state[3];
+        for (i in 0..48) {
+            let round = i / 16;
+            let sum = add32(add32(a, mix(round, b, c, d)), add32(x[ORDER[i]], CONSTANTS[round]));
+            a = d;
+            d = c;
+            c = b;
+            b = rotateLeft(sum, TURNS[round * 4 + i % 4]);
+        }
+        state = [add32(state[0], a), add32(state[1], b), add32(state[2], c), add32(state[3], d)];
+        at = at + 64;
+    }
+    return wordsToBytes(state);
+}

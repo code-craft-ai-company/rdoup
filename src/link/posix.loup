@@ -1,0 +1,177 @@
+@mode(host.native)
+
+# link.posix: the socket calls that Linux and macOS share, named once.
+#
+# These are the C library's functions, declared with `extern native "c"` and private to this module. The two systems
+# differ in a few numbers, so what they do not share is a parameter (`Flavour`).
+
+from link.calls import (SocketCalls, WOULD_WAIT, BROKEN);
+from loup.ui.backend.native.mem import (nativeSize, zero, ld8, ldi32, st32);
+
+@symbol("getaddrinfo") extern native "c" func c_getaddrinfo(host: string, port: string, hints: int, out: int): int32;
+@symbol("freeaddrinfo") extern native "c" func c_freeaddrinfo(list: int): void;
+@symbol("socket") extern native "c" func c_socket(family: int32, kind: int32, protocol: int32): int32;
+@symbol("connect") extern native "c" func c_connect(fd: int32, address: int, length: uint32): int32;
+@symbol("poll") extern native "c" func c_poll(fds: int, count: uint32, timeout: int32): int32;
+@symbol("getsockopt") extern native "c" func c_getsockopt(fd: int32, level: int32, name: int32, value: int, length: int): int32;
+@symbol("setsockopt") extern native "c" func c_setsockopt(fd: int32, level: int32, name: int32, value: int, length: uint32): int32;
+@symbol("recv") extern native "c" func c_recv(fd: int32, memory: int, size: int, flags: int32): int;
+@symbol("send") extern native "c" func c_send(fd: int32, memory: int, size: int, flags: int32): int;
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+@symbol("getentropy") extern native "c" func c_getentropy(memory: int, size: int): int32;
+@symbol("malloc") extern native "c" func c_malloc(size: int): int;
+@symbol("free") extern native "c" func c_free(memory: int): void;
+
+const STREAM: int = 1;
+const TCP: int = 6;
+const TCP_NODELAY: int = 1;
+const POLL_OUT: int = 4;
+const EINTR: int = 4;
+## The most random bytes the system gives in one call.
+const ENTROPY_AT_ONCE: int = 256;
+
+## What Linux and macOS do not agree on.
+pub struct Flavour {
+    pub addressOffset: int;
+    ## Added to the socket type.
+    pub socketFlags: int;
+    ## Finishes a new socket (macOS sets here what Linux takes as flags).
+    pub prepare: fn(int): void;
+    pub sendFlags: int;
+    pub solSocket: int;
+    pub soError: int;
+    pub inProgress: int;
+    pub tryAgain: int;
+    pub errno: fn(): int;
+}
+
+func allocate(size: int): int {
+    let memory = c_malloc(nativeSize(size));
+    if (memory == 0) {
+        throw IoError("out of memory");
+    }
+    zero(memory, nativeSize(size));
+    return memory;
+}
+
+func release(memory: int): void {
+    c_free(memory);
+}
+
+func resolve(host: string, port: string): int {
+    # struct addrinfo starts with four ints: flags, family, socket type, protocol. Only the type is asked for.
+    let hints = allocate(48);
+    let out = allocate(8);
+    st32(hints + 8, STREAM);
+    let failed = c_getaddrinfo(host, port, hints, out) as int;
+    let list = if (failed == 0) { Volatile[int].at(out).read() } else { 0 };
+    release(hints);
+    release(out);
+    return list;
+}
+
+func freeAddresses(list: int): void {
+    if (list != 0) {
+        c_freeaddrinfo(list);
+    }
+}
+
+func close(fd: int): void {
+    c_close(fd as int32);
+}
+
+## Sets an integer socket option.
+pub func setOption(fd: int, level: int, name: int, value: int): void {
+    let memory = allocate(8);
+    st32(memory, value);
+    c_setsockopt(fd as int32, level as int32, name as int32, memory, 4 as uint32);
+    release(memory);
+}
+
+## The error a socket ended its connection attempt with, 0 for none.
+func pendingError(fd: int, f: Flavour): int {
+    let memory = allocate(16);
+    st32(memory + 8, 4);
+    let failed = c_getsockopt(fd as int32, f.solSocket as int32, f.soError as int32, memory, memory + 8) as int;
+    let code = if (failed == 0) { ldi32(memory) } else { failed };
+    release(memory);
+    return code;
+}
+
+func connectionState(fd: int, f: Flavour): int {
+    # struct pollfd: the socket, then the events wanted (16 bits) and the events found (16 bits)
+    let entry = allocate(8);
+    st32(entry, fd);
+    st32(entry + 4, POLL_OUT);
+    let ready = c_poll(entry, 1 as uint32, 0 as int32) as int;
+    release(entry);
+    if (ready <= 0) {
+        return 0;
+    }
+    return if (pendingError(fd, f) == 0) { 1 } else { 2 };
+}
+
+## A count from `recv` or `send`, with the two failures that only mean "later" told apart from the rest.
+func outcome(count: int, f: Flavour): int {
+    if (count >= 0) {
+        return count;
+    }
+    let readErrno = f.errno;
+    let code = readErrno();
+    return if (code == f.tryAgain or code == EINTR) { WOULD_WAIT } else { BROKEN };
+}
+
+## The socket calls of the system that `f` describes.
+pub func posixCalls(f: Flavour): SocketCalls {
+    return SocketCalls(
+        resolve = resolve,
+        freeAddresses = freeAddresses,
+        addressOffset = f.addressOffset,
+        socket = func(family: int): int {
+            let fd = c_socket(family as int32, (STREAM + f.socketFlags) as int32, TCP as int32) as int;
+            if (fd >= 0) {
+                let prepare = f.prepare;
+                prepare(fd);
+                # keys and clicks are small and must not wait for company
+                setOption(fd, TCP, TCP_NODELAY, 1);
+            }
+            return fd;
+        },
+        connect = func(fd: int, address: int, length: int): bool {
+            let failed = c_connect(fd as int32, address, length as uint32) as int;
+            let readErrno = f.errno;
+            return failed == 0 or readErrno() == f.inProgress;
+        },
+        connected = func(fd: int): int {
+            return connectionState(fd, f);
+        },
+        receive = func(fd: int, memory: int, size: int): int {
+            return outcome(c_recv(fd as int32, memory, size, 0 as int32), f);
+        },
+        send = func(fd: int, memory: int, size: int): int {
+            return outcome(c_send(fd as int32, memory, size, f.sendFlags as int32), f);
+        },
+        close = close,
+        allocate = allocate,
+        release = release
+    );
+}
+
+## `count` random bytes from the system, fit for keys.
+pub func posixRandom(count: int): list[int] {
+    var out: list[int] = [];
+    let memory = allocate(ENTROPY_AT_ONCE);
+    while (out.len() < count) {
+        let missing = count - out.len();
+        let size = if (missing < ENTROPY_AT_ONCE) { missing } else { ENTROPY_AT_ONCE };
+        if ((c_getentropy(memory, size) as int) != 0) {
+            release(memory);
+            throw IoError("the system gave no random bytes");
+        }
+        for (i in 0..size) {
+            out.push(ld8(memory + i));
+        }
+    }
+    release(memory);
+    return out;
+}

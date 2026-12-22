@@ -1,0 +1,49 @@
+@mode(host.dual)
+
+# legacy.pad: what MD4 and MD5 share: 64-byte little-endian blocks and 32-bit arithmetic that wraps.
+
+## `a + b` modulo 2^32.
+pub func add32(a: int, b: int): int {
+    return (a + b) & 0xffffffff;
+}
+
+## The 32-bit word `v` rotated left by `n` bits.
+pub func rotateLeft(v: int, n: int): int {
+    return ((v << n) | (v >> (32 - n))) & 0xffffffff;
+}
+
+## `message`, a 1 bit, zeros, and the message's length in bits as a 64-bit little-endian integer.
+pub func padded(message: list[int]): list[int] {
+    var out = message;
+    out.push(0x80);
+    while (out.len() % 64 != 56) {
+        out.push(0);
+    }
+    var bits = message.len() * 8;
+    for (i in 0..8) {
+        out.push(bits & 255);
+        bits = bits >> 8;
+    }
+    return out;
+}
+
+## The sixteen little-endian words of the block at `at`.
+pub func words(data: list[int], at: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..16) {
+        let p = at + i * 4;
+        out.push(data[p] | (data[p + 1] << 8) | (data[p + 2] << 16) | (data[p + 3] << 24));
+    }
+    return out;
+}
+
+## Words as little-endian bytes.
+pub func wordsToBytes(state: list[int]): list[int] {
+    var out: list[int] = [];
+    for (w in state) {
+        for (i in 0..4) {
+            out.push((w >> (8 * i)) & 255);
+        }
+    }
+    return out;
+}

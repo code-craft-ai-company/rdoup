@@ -1,0 +1,298 @@
+@mode(host.dual)
+
+# base.inflate: a zlib stream (RFC 1950, RFC 1951) decoded in pieces.
+#
+# VNC's ZRLE encoding sends one zlib stream for the whole connection. Each rectangle carries the next piece of it,
+# flushed to a byte boundary, and may refer back to pixels of earlier rectangles. So the decoder keeps the last 32 KiB
+# of its output between calls; a one-shot decoder would fail at the second rectangle.
+
+from base.wire import (ProtocolError);
+
+const WINDOW: int = 32768;
+const QUICK_BITS: int = 10;
+const QUICK_SIZE: int = 1024;
+const MAX_BITS: int = 15;
+const END_OF_BLOCK: int = 256;
+
+let LENGTH_BASE: list[int] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+];
+let LENGTH_EXTRA: list[int] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+];
+let DISTANCE_BASE: list[int] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577
+];
+let DISTANCE_EXTRA: list[int] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+];
+let CODE_ORDER: list[int] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+func zeros(n: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..n) {
+        out.push(0);
+    }
+    return out;
+}
+
+## A canonical Huffman code. Codes of up to QUICK_BITS bits are found with one table lookup; longer ones, which are
+## rare by design, are walked a bit at a time.
+class Huffman {
+    ## By the next QUICK_BITS bits: `symbol * 16 + length`, or 0 when the code is longer.
+    pub let quick: list[int];
+    ## How many codes have each length, and the symbols in code order.
+    pub let counts: list[int];
+    pub let symbols: list[int];
+
+    new(lengths: list[int]) {
+        var counts = zeros(MAX_BITS + 1);
+        for (n in lengths) {
+            counts[n] = counts[n] + 1;
+        }
+        counts[0] = 0;
+        var offsets = zeros(MAX_BITS + 2);
+        var starts = zeros(MAX_BITS + 2);
+        var code = 0;
+        for (n in 1..MAX_BITS + 1) {
+            offsets[n + 1] = offsets[n] + counts[n];
+            code = (code + counts[n - 1]) * 2;
+            starts[n] = code;
+            if (code + counts[n] > (1 << n)) {
+                throw ProtocolError("compressed data has an impossible Huffman code");
+            }
+        }
+        var symbols = zeros(lengths.len());
+        var quick = zeros(QUICK_SIZE);
+        for (symbol in 0..lengths.len()) {
+            let n = lengths[symbol];
+            if (n > 0) {
+                symbols[offsets[n]] = symbol;
+                offsets[n] = offsets[n] + 1;
+                if (n <= QUICK_BITS) {
+                    # the stream carries a code's first bit lowest, so the table is indexed by the reversed code
+                    var reversed = 0;
+                    for (k in 0..n) {
+                        reversed = reversed | (((starts[n] >> k) & 1) << (n - 1 - k));
+                    }
+                    while (reversed < QUICK_SIZE) {
+                        quick[reversed] = symbol * 16 + n;
+                        reversed = reversed + (1 << n);
+                    }
+                }
+                starts[n] = starts[n] + 1;
+            }
+        }
+        this.counts = counts;
+        this.symbols = symbols;
+        this.quick = quick;
+    }
+}
+
+func fixedLiterals(): Huffman {
+    var lengths: list[int] = [];
+    for (i in 0..288) {
+        let n = if (i < 144) { 8 } else if (i < 256) { 9 } else if (i < 280) { 7 } else { 8 };
+        lengths.push(n);
+    }
+    return Huffman(lengths);
+}
+
+func fixedDistances(): Huffman {
+    var lengths: list[int] = [];
+    for (i in 0..30) {
+        lengths.push(5);
+    }
+    return Huffman(lengths);
+}
+
+pub class Inflater {
+    var input: list[int] = [];
+    var at: int = 0;
+    ## Bits read from `input` and not used yet, the next one lowest.
+    var hold: int = 0;
+    var held: int = 0;
+    ## The tail of earlier output, then this call's.
+    var output: list[int] = [];
+    var started: bool = false;
+    var limit: int = 0;
+
+    ## Decodes the next piece of the stream. `limit` is the most output the caller can use; more is an error, so a
+    ## small message cannot expand without bound.
+    pub modifier func inflate(data: list[int], limit: int): list[int] {
+        this.input = data;
+        this.at = 0;
+        this.hold = 0;
+        this.held = 0;
+        if (this.output.len() > WINDOW) {
+            this.output = this.output.slice(this.output.len() - WINDOW, this.output.len());
+        }
+        let before = this.output.len();
+        this.limit = before + limit;
+        if (not this.started) {
+            let method = this.bits(8);
+            let flags = this.bits(8);
+            if ((method & 15) != 8 or (method * 256 + flags) % 31 != 0) {
+                throw ProtocolError("compressed data is not a zlib stream");
+            }
+            this.started = true;
+        }
+        var last = false;
+        while (not last and this.at < this.input.len()) {
+            last = this.bits(1) == 1;
+            let kind = this.bits(2);
+            if (kind == 0) {
+                this.storedBlock();
+            } else if (kind == 1) {
+                this.codedBlock(fixedLiterals(), fixedDistances());
+            } else if (kind == 2) {
+                this.dynamicBlock();
+            } else {
+                throw ProtocolError("compressed data has a block of an unknown kind");
+            }
+        }
+        return this.output.slice(before, this.output.len());
+    }
+
+    ## Makes at least `n` bits ready, or as many as the input still has.
+    modifier func refill(n: int): void {
+        while (this.held < n and this.at < this.input.len()) {
+            this.hold = this.hold | (this.input[this.at] << this.held);
+            this.at = this.at + 1;
+            this.held = this.held + 8;
+        }
+    }
+
+    modifier func bits(n: int): int {
+        this.refill(n);
+        if (this.held < n) {
+            throw ProtocolError("compressed data ends too soon");
+        }
+        let v = this.hold & ((1 << n) - 1);
+        this.hold = this.hold >> n;
+        this.held = this.held - n;
+        return v;
+    }
+
+    modifier func symbol(code: Huffman): int {
+        this.refill(MAX_BITS);
+        let entry = code.quick[this.hold & (QUICK_SIZE - 1)];
+        if (entry != 0) {
+            let n = entry & 15;
+            if (n > this.held) {
+                throw ProtocolError("compressed data ends too soon");
+            }
+            this.hold = this.hold >> n;
+            this.held = this.held - n;
+            return entry >> 4;
+        }
+        var value = 0;
+        var first = 0;
+        var index = 0;
+        for (n in 1..MAX_BITS + 1) {
+            value = value | this.bits(1);
+            let count = code.counts[n];
+            if (value - first < count) {
+                return code.symbols[index + value - first];
+            }
+            index = index + count;
+            first = (first + count) * 2;
+            value = value * 2;
+        }
+        throw ProtocolError("compressed data has an unknown code");
+    }
+
+    modifier func emit(byte: int): void {
+        if (this.output.len() >= this.limit) {
+            throw ProtocolError("compressed data expands beyond its rectangle");
+        }
+        this.output.push(byte);
+    }
+
+    modifier func storedBlock(): void {
+        # a stored block starts at the next byte boundary
+        let spare = this.held % 8;
+        this.bits(spare);
+        let length = this.bits(16);
+        let check = this.bits(16);
+        if (length + check != 65535) {
+            throw ProtocolError("a stored block's length is damaged");
+        }
+        for (i in 0..length) {
+            this.emit(this.bits(8));
+        }
+    }
+
+    modifier func dynamicBlock(): void {
+        let literalCount = this.bits(5) + 257;
+        let distanceCount = this.bits(5) + 1;
+        let codeCount = this.bits(4) + 4;
+        var codeLengths = zeros(19);
+        for (i in 0..codeCount) {
+            codeLengths[CODE_ORDER[i]] = this.bits(3);
+        }
+        let code = Huffman(codeLengths);
+        var lengths: list[int] = [];
+        while (lengths.len() < literalCount + distanceCount) {
+            let symbol = this.symbol(code);
+            if (symbol < 16) {
+                lengths.push(symbol);
+            } else {
+                var value = 0;
+                var times = 0;
+                if (symbol == 16) {
+                    if (lengths.len() == 0) {
+                        throw ProtocolError("compressed data repeats a length before the first");
+                    }
+                    value = lengths[lengths.len() - 1];
+                    times = 3 + this.bits(2);
+                } else if (symbol == 17) {
+                    times = 3 + this.bits(3);
+                } else {
+                    times = 11 + this.bits(7);
+                }
+                for (i in 0..times) {
+                    lengths.push(value);
+                }
+            }
+        }
+        if (lengths.len() != literalCount + distanceCount) {
+            throw ProtocolError("compressed data has too many code lengths");
+        }
+        this.codedBlock(Huffman(lengths.slice(0, literalCount)), Huffman(lengths.slice(literalCount, lengths.len())));
+    }
+
+    modifier func codedBlock(literals: Huffman, distances: Huffman): void {
+        while (true) {
+            let symbol = this.symbol(literals);
+            if (symbol < END_OF_BLOCK) {
+                this.emit(symbol);
+            } else if (symbol == END_OF_BLOCK) {
+                return;
+            } else {
+                this.repeat(symbol - 257, distances);
+            }
+        }
+    }
+
+    ## Copies earlier output: length code `index`, then a distance code.
+    modifier func repeat(index: int, distances: Huffman): void {
+        if (index >= LENGTH_BASE.len()) {
+            throw ProtocolError("compressed data has an unknown length code");
+        }
+        let length = LENGTH_BASE[index] + this.bits(LENGTH_EXTRA[index]);
+        let far = this.symbol(distances);
+        if (far >= DISTANCE_BASE.len()) {
+            throw ProtocolError("compressed data has an unknown distance code");
+        }
+        let distance = DISTANCE_BASE[far] + this.bits(DISTANCE_EXTRA[far]);
+        if (distance > this.output.len()) {
+            throw ProtocolError("compressed data refers to output before its start");
+        }
+        # one byte at a time: a copy may run into the bytes it is making
+        for (i in 0..length) {
+            this.emit(this.output[this.output.len() - distance]);
+        }
+    }
+}

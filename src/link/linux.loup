@@ -1,0 +1,34 @@
+@mode(host.native)
+
+# link.linux: Linux's numbers for `link.posix`.
+
+from link.calls import (SocketCalls);
+from link.posix import (Flavour, posixCalls);
+from loup.ui.backend.native.mem import (ldi32);
+
+@symbol("__errno_location") extern native "c" func c_errno_location(): int;
+
+const SOCK_NONBLOCK: int = 0x800;
+const SOCK_CLOEXEC: int = 0x80000;
+const MSG_NOSIGNAL: int = 0x4000;
+
+func errno(): int {
+    return ldi32(c_errno_location());
+}
+
+func nothing(fd: int): void {}
+
+## Linux's socket calls, for the holder of the "net" permission: `linuxCalls(runtime.net())`.
+pub func linuxCalls(permission: NetCapability): SocketCalls {
+    return posixCalls(Flavour(
+        addressOffset = 24,
+        socketFlags = SOCK_NONBLOCK + SOCK_CLOEXEC,
+        prepare = nothing,
+        sendFlags = MSG_NOSIGNAL,
+        solSocket = 1,
+        soError = 4,
+        inProgress = 115,
+        tryAgain = 11,
+        errno = errno
+    ));
+}

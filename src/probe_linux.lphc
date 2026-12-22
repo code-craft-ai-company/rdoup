@@ -1,0 +1,88 @@
+@mode(host.native)
+
+# probe: connects without a window, waits for the picture to settle and writes it to a file.
+#
+#     probe HOST PORT USER PASSWORD PICTURE.ppm
+#
+# It checks the protocol against a real server on a machine with no display, and is the shortest complete example of
+# a session: a link, a protocol, and a loop that moves bytes between them.
+
+from io.fs import (writeBytes);
+from system.time import (monotonicNs, sleepNs);
+from app.connection import (Connection);
+from base.framebuffer import (Framebuffer);
+from base.session import (Login, Phase, Key);
+from base.wire import (utf8);
+from link.posix import (posixRandom);
+from link.linux import (linuxCalls);
+from link.tcp import (TcpLink);
+from vnc.session import (VncSession);
+
+const MILLISECOND: int = 1000000;
+const QUIET: int = 1500;
+const GIVE_UP: int = 30000;
+
+## The picture in the PPM format: a line of text, then three bytes for each pixel.
+func toPpm(screen: Framebuffer): list[int] {
+    var out = utf8(i"P6 {$ screen.width() $} {$ screen.height() $} 255\n");
+    for (y in 0..screen.height()) {
+        for (x in 0..screen.width()) {
+            let pixel = screen.pixel(x, y);
+            out.push((pixel >> 16) & 255);
+            out.push((pixel >> 8) & 255);
+            out.push(pixel & 255);
+        }
+    }
+    return out;
+}
+
+safe func main(): int {
+    let args = runtime.args();
+    if (args.len() < 5) {
+        print("usage: probe HOST PORT USER PASSWORD PICTURE.ppm");
+        return 2;
+    }
+    let login = Login(user = args[2], domain = "", password = args[3]);
+    let session = VncSession(login, posixRandom);
+    let link = TcpLink(linuxCalls(runtime.net()), args[0], args[1].to_int());
+    let connection = Connection(session, link);
+
+    let started = monotonicNs();
+    var lastNews = started;
+    while (true) {
+        let busy = connection.turn();
+        let now = monotonicNs();
+        if (busy) {
+            lastNews = now;
+        }
+        match connection.phase() {
+            Phase.Closed(reason) => {
+                print(i"closed: {$ reason $}");
+                return 1;
+            },
+            Phase.AskTrust(fingerprint) => {
+                print(i"certificate: {$ fingerprint $}");
+                session.trust(true);
+            },
+            Phase.Running => {
+                if (now - lastNews > QUIET * MILLISECOND) {
+                    break;
+                }
+            },
+            Phase.Opening(step) => {
+                if (now - started > GIVE_UP * MILLISECOND) {
+                    print(i"gave up while {$ step $}");
+                    return 1;
+                }
+            },
+        }
+        if (not busy) {
+            sleepNs(5 * MILLISECOND);
+        }
+    }
+    let screen = session.screen();
+    writeBytes(args[4], bytesFromInts(toPpm(screen)));
+    print(i"{$ session.title() $}: {$ screen.width() $}x{$ screen.height() $} written to {$ args[4] $}");
+    connection.close();
+    return 0;
+}

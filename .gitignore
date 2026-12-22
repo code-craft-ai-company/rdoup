@@ -1,0 +1,7 @@
+.loup-cache/
+.temp/
+*.loupbuild.fp
+/rdoup
+/rdoup.exe
+/probe
+known-hosts.txt

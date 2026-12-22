@@ -1,0 +1,53 @@
+@mode(host.native)
+
+# link.macos: macOS's numbers for `link.posix`.
+
+from link.calls import (SocketCalls);
+from link.posix import (Flavour, posixCalls, setOption);
+from loup.ui.backend.native.mem import (ldi32);
+
+@symbol("__error") extern native "c" func c_error(): int;
+
+# `fcntl` is variadic: C passes its third argument by the rules for `...`. On an Intel Mac that is the third register,
+# on Apple silicon it is the first word on the stack, after eight registers. This declaration fills all eight and the
+# stack word, so the value is where either processor looks.
+@symbol("fcntl") extern native "c" func c_fcntl(
+    fd: int32, command: int32, a: int, b: int, c: int, d: int, e: int, f: int, onStack: int
+): int32;
+
+const F_SETFD: int = 2;
+const F_SETFL: int = 4;
+const FD_CLOEXEC: int = 1;
+const O_NONBLOCK: int = 4;
+const SOL_SOCKET: int = 0xffff;
+const SO_NOSIGPIPE: int = 0x1022;
+
+func errno(): int {
+    return ldi32(c_error());
+}
+
+func setFlag(fd: int, command: int, value: int): void {
+    c_fcntl(fd as int32, command as int32, value, 0, 0, 0, 0, 0, value);
+}
+
+func prepare(fd: int): void {
+    setFlag(fd, F_SETFL, O_NONBLOCK);
+    setFlag(fd, F_SETFD, FD_CLOEXEC);
+    # writing to a closed connection must be an error, not a signal that ends the program
+    setOption(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
+}
+
+## macOS's socket calls, for the holder of the "net" permission: `macosCalls(runtime.net())`.
+pub func macosCalls(permission: NetCapability): SocketCalls {
+    return posixCalls(Flavour(
+        addressOffset = 32,
+        socketFlags = 0,
+        prepare = prepare,
+        sendFlags = 0,
+        solSocket = SOL_SOCKET,
+        soError = 0x1007,
+        inProgress = 36,
+        tryAgain = 35,
+        errno = errno
+    ));
+}
