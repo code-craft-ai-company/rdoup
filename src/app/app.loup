@@ -191,9 +191,9 @@ pub class App {
     }
 
     modifier func wheel(session: RemoteSession, delta: Point, unit: WheelUnit, at: Point): void {
-        # a notch of a mouse wheel is three lines, or about 48 pixels of a touchpad
+        # Loup UI's "line" is a notch of a mouse wheel; a touchpad moves by pixels
         let perNotch = match unit {
-            WheelUnit.Line => 3,
+            WheelUnit.Line => 1,
             WheelUnit.Px => 48,
         };
         this.turned = this.turned + delta.y.divInt(perNotch);

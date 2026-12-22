@@ -85,7 +85,8 @@ bytes to send, so that a test can play the server, and `app.connection` can join
 | | |
 |---|---|
 | RDOUP on Linux | Built, run, and used against the servers below |
-| RDOUP on macOS and Windows | Type-checked only. Not yet built or run |
+| RDOUP on Windows | Built on Linux and used under Wine, against the same servers. Not yet tried on Windows itself |
+| RDOUP on macOS | Compiles for Apple silicon. Not yet run |
 | VNC | TigerVNC, with and without a password |
 | Apple's sign-in | Tests only. Not yet tried with a Mac |
 | Remote Desktop | xrdp (TLS), and FreeRDP's shadow server (Network Level Authentication). Not yet tried with Windows |
