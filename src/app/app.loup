@@ -21,6 +21,7 @@ from loup.ui.core.ports import (Ports);
 from loup.ui.core.ui import (Ui, surfaceRect);
 from loup.ui.core.windows import (windowRepaint, windowResize, windowScale, windowSize);
 from loup.ui.paint.tile import (Tile);
+from system.time import (sleepNs);
 from app.address import (parseAddress);
 from app.connection import (Connection);
 from app.form import (Form, FormState, Wish, buildForm, fieldText);
@@ -37,6 +38,10 @@ from link.tcp import (TcpLink);
 pub const FRAMES_PER_TURN: int = 4;
 ## Turns the loop goes on drawing after the form changed, so that the change reaches the screen before the loop sleeps.
 const SETTLING_TURNS: int = 4;
+## After this many frames in which nothing arrived and the user did nothing, each frame is followed by a rest. It saves
+## the processor, and a key pressed meanwhile waits no longer than one rest.
+const QUIET_FRAMES: int = 60;
+const REST: int = 50000000;
 const TILE: int = 4096;
 const NOTHING: Area = Area(x = 0, y = 0, w = 0, h = 0);
 
@@ -69,6 +74,7 @@ pub class App {
     ## The sentence on the form.
     var shown: string = "";
     var settling: int = SETTLING_TURNS;
+    var quiet: int = 0;
     let keyboard: Keyboard;
     var buttons: int = 0;
     ## The wheel's movement that does not make a whole notch yet.
@@ -115,8 +121,9 @@ pub class App {
     safe modifier func frame(reads inputs: FrameInputs): DamageSet {
         match this.connection {
             Some(connection) => {
-                connection.turn();
+                let busy = connection.turn();
                 if (this.remote) {
+                    this.rest(busy or inputCount(inputs) > 0);
                     for (i in 0..inputCount(inputs)) {
                         this.remoteEvent(connection.session, inputEvent(inputs, inputRecord(inputs, i)));
                     }
@@ -128,6 +135,14 @@ pub class App {
             None => {},
         }
         return damageNone();
+    }
+
+    ## Rests when nothing has happened for a while.
+    modifier func rest(busy: bool): void {
+        this.quiet = if (busy) { 0 } else { this.quiet + 1 };
+        if (this.quiet > QUIET_FRAMES) {
+            sleepNs(REST);
+        }
     }
 
     ## Events for the remote computer.
