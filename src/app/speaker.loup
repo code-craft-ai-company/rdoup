@@ -1,0 +1,194 @@
+@mode(host.native)
+
+# app.speaker: plays the remote computer's sound.
+#
+# Loup UI's audio sink takes blocks of samples and keeps a few, about a sixth of a second in all. The network delivers
+# sound in bursts. So the speaker waits for a tenth of a second of sound before it starts, and when far too much has
+# piled up it skips ahead, because sound that lags behind the picture is worse than a gap.
+
+from loup.ui.backend.contract import (AudioBlock, AudioSinkHost, InputEvent, audioBlock);
+from base.sound import (Sound);
+
+const WINDOW: int = 1;
+## Frames, a sample for each channel, in a block.
+const BLOCK: int = 1024;
+## How many turns to wait for more sound before a short one is played as it is.
+const PATIENCE: int = 8;
+const NO_REQUEST: int = -1;
+
+enum Device {
+    Closed,
+    ## Asked for; the answer comes as an event.
+    Opening,
+    Open,
+    ## There is none, or it does not take this sound.
+    Missing,
+}
+
+pub class Speaker {
+    let host: Option[AudioSinkHost];
+    var device: Device = Device.Closed;
+    var request: int = NO_REQUEST;
+    var rate: int = 0;
+    var channels: int = 0;
+    ## The samples that the device has not taken, from `at` on.
+    var samples: list[int] = [];
+    var at: int = 0;
+    ## Frames that the device took and has not played.
+    var queued: int = 0;
+    ## Gathering sound before starting, for this many more turns.
+    var patience: int = PATIENCE;
+    var block: AudioBlock;
+
+    new(host: Option[AudioSinkHost]) {
+        this.host = host;
+        this.block = audioBlock();
+    }
+
+    func waiting(): int {
+        return this.samples.len() - this.at;
+    }
+
+    ## Takes the sound that arrived, and gives the device what it has room for. Called once a frame.
+    pub modifier func turn(arrived: list[Sound]): void {
+        match this.host {
+            Some(host) => {
+                for (sound in arrived) {
+                    this.add(host, sound);
+                }
+                match this.device {
+                    Device.Open => {
+                        this.feed(host);
+                    },
+                    _ => {},
+                }
+            },
+            None => {},
+        }
+    }
+
+    ## Takes an event from the device; false when the event is about something else.
+    pub modifier func hears(event: InputEvent): bool {
+        match event {
+            InputEvent.AudioOpened(request, info) => {
+                if (request == this.request) {
+                    let fits = info.rate == this.rate and info.channels == this.channels;
+                    this.device = if (fits) { Device.Open } else { Device.Missing };
+                }
+            },
+            InputEvent.AudioOpenFailed(request, reason) => {
+                if (request == this.request) {
+                    this.device = Device.Missing;
+                }
+            },
+            InputEvent.AudioQueued(frames) => {
+                this.queued = frames;
+            },
+            InputEvent.AudioUnderrun(frames) => {},
+            InputEvent.AudioDeviceChanged(info) => {
+                # without channels the device is gone; the next sound asks for another
+                if (info.channels == 0) {
+                    this.device = Device.Closed;
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        return true;
+    }
+
+    ## Stops at once.
+    pub modifier func stop(): void {
+        match this.host {
+            Some(host) => {
+                let closeDevice = host.close;
+                closeDevice(WINDOW);
+            },
+            None => {},
+        }
+        this.device = Device.Closed;
+        this.request = NO_REQUEST;
+        this.samples = [];
+        this.at = 0;
+        this.queued = 0;
+        this.patience = PATIENCE;
+    }
+
+    modifier func add(host: AudioSinkHost, sound: Sound): void {
+        if (sound.rate != this.rate or sound.channels != this.channels) {
+            this.stop();
+            this.rate = sound.rate;
+            this.channels = sound.channels;
+        }
+        match this.device {
+            Device.Missing => {
+                return;
+            },
+            Device.Closed => {
+                let openDevice = host.open;
+                match openDevice(WINDOW, sound.rate, sound.channels, BLOCK) {
+                    Ok(request) => {
+                        this.request = request;
+                        this.device = Device.Opening;
+                    },
+                    Err(problem) => {
+                        this.device = Device.Missing;
+                        return;
+                    },
+                }
+            },
+            _ => {},
+        }
+        # drop what was played, and what is too old to play
+        let second = this.rate * this.channels;
+        if (this.waiting() > second) {
+            this.at = this.samples.len() - second // 5 // this.channels * this.channels;
+        }
+        if (this.at > second) {
+            this.samples = this.samples.slice(this.at, this.samples.len());
+            this.at = 0;
+        }
+        for (sample in sound.samples) {
+            this.samples.push(sample);
+        }
+    }
+
+    modifier func feed(host: AudioSinkHost): void {
+        if (this.waiting() == 0 and this.queued == 0) {
+            this.patience = PATIENCE;
+            return;
+        }
+        if (this.patience > 0 and this.waiting() < this.rate * this.channels // 10) {
+            this.patience = this.patience - 1;
+            return;
+        }
+        this.patience = 0;
+        let submitBlock = host.submit;
+        while (this.waiting() >= this.channels) {
+            var frames = this.waiting() // this.channels;
+            if (frames >= BLOCK) {
+                frames = BLOCK;
+            } else if (this.queued >= BLOCK) {
+                # there is time to wait for a whole block
+                return;
+            }
+            let count = frames * this.channels;
+            for (i in 0..count) {
+                this.block.samples[i] = this.samples[this.at + i];
+            }
+            this.block.frames = frames;
+            this.block.channels = this.channels;
+            match submitBlock(WINDOW, this.block) {
+                Ok(done) => {
+                    this.at = this.at + count;
+                    this.queued = this.queued + frames;
+                },
+                Err(problem) => {
+                    # the device has enough for now
+                    return;
+                },
+            }
+        }
+    }
+}

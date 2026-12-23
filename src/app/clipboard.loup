@@ -5,54 +5,87 @@
 # Loup UI holds what the program copied (its *tip*) and answers for it while the form is shown. While the remote screen
 # is shown Loup UI sees no events, so the questions that arrive then are noted here, and answered from the tip between
 # two turns of the window's loop.
+#
+# On Linux it carries pictures too, as PNG files. Loup UI passes on nothing but text on Windows and macOS.
 
 from core.sensitivity import (OPEN);
 from loup.ui.error import (UiError);
 from loup.ui.mem import (TextByteSource);
-from loup.ui.clipboard.payload import (CLIP_KIND_TEXT);
+from loup.ui.clipboard.payload import (CLIP_KIND_PNG, CLIP_KIND_TEXT);
 from loup.ui.clipboard.tip import (clipAddBytes, clipBegin, clipCommit);
 from loup.ui.core.cliptip import (clipTipLost, clipTipRender);
 from loup.ui.core.ui import (Ui);
+from base.png import (readPng, writePng);
 from base.session import (RemoteSession);
 from base.text import (withoutReturns);
+from base.wire import (ProtocolError);
 
 const NO_REQUEST: int = -1;
+## No kind of data.
+const NO_KIND: int = -1;
 const NO_OBJECT: int = -1;
 const NO_SCHEMA: int = -1;
+## A larger picture is not passed on, in pixels.
+const LARGEST_PICTURE: int = 8500000;
 
-## A question from the system: the text that was copied here, for another program.
+## A question from the system: what was copied here, for another program.
 struct Question {
     request: int;
     kind: int;
 }
 
 pub class LocalClipboard {
-    ## Whether to look at the system's clipboard at the next `exchange`.
-    var looking: bool = false;
+    ## Whether Loup UI passes on pictures here.
+    let pictures: bool;
+    ## What to look for on the system's clipboard at the next `exchange`.
+    var wanted: int = NO_KIND;
     ## The look that is not answered yet.
     var request: int = NO_REQUEST;
     var questions: list[Question] = [];
     ## Another program copied something.
     var taken: bool = false;
-    ## What both sides have.
+    ## What both sides have: text, or a picture as a PNG file.
     var common: list[int] = [];
 
-    new() {}
+    new(pictures: bool) {
+        this.pictures = pictures;
+    }
 
     pub modifier func look(): void {
-        this.looking = true;
+        this.wanted = CLIP_KIND_TEXT;
     }
 
     ## The system's answer to a look.
-    pub modifier func arrived(session: RemoteSession, request: int, bytes: list[int]): void {
+    pub modifier func arrived(session: RemoteSession, request: int, kind: int, bytes: list[int]): void {
         if (request != this.request) {
             return;
         }
         this.request = NO_REQUEST;
+        if (kind == CLIP_KIND_PNG) {
+            this.pictureArrived(session, bytes);
+            return;
+        }
+        if (bytes.len() == 0 and this.pictures) {
+            # no text, but perhaps a picture
+            this.wanted = CLIP_KIND_PNG;
+            return;
+        }
         let text = withoutReturns(bytes);
         if (text.len() > 0 and text != this.common) {
             this.common = text;
             session.offerText(text);
+        }
+    }
+
+    modifier func pictureArrived(session: RemoteSession, file: list[int]): void {
+        if (file.len() == 0 or file == this.common) {
+            return;
+        }
+        this.common = file;
+        try {
+            session.offerPicture(readPng(file, LARGEST_PICTURE));
+        } catch (ProtocolError as problem) {
+            # not a picture that RDOUP can read
         }
     }
 
@@ -73,43 +106,56 @@ pub class LocalClipboard {
             Some(port) => {
                 let answer = port.provideBack;
                 for (question in this.questions) {
-                    let text = clipTipRender(edits: ui.core.stores.clip, question.kind);
-                    answer(ui.core.ports.ctx, question.request, question.kind, ui.core.elements.texts, text);
+                    let data = clipTipRender(edits: ui.core.stores.clip, question.kind);
+                    answer(ui.core.ports.ctx, question.request, question.kind, ui.core.elements.texts, data);
                 }
                 this.questions = [];
                 if (this.taken) {
                     this.taken = false;
                     clipTipLost(edits: ui.core.stores.clip, edits: ui.core.elements.texts)?;
                 }
-                if (this.looking) {
-                    this.looking = false;
+                if (this.wanted != NO_KIND) {
+                    let kind = this.wanted;
+                    this.wanted = NO_KIND;
                     # asked even when the tip thinks its text is the system's: a Wayland compositor may have ignored it
                     let ask = port.request;
-                    this.request = ask(ui.core.ports.ctx, CLIP_KIND_TEXT)?;
+                    this.request = ask(ui.core.ports.ctx, kind)?;
                 }
             },
         }
         match session.takeText() {
             Some(text) => {
                 this.common = text;
-                match this.copy(edits: ui, text) {
-                    Ok(_) => {},
-                    # too long for Loup UI's store, which then keeps what it had
-                    Err(problem) => {},
-                }
+                this.copy(edits: ui, CLIP_KIND_TEXT, text);
+            },
+            None => {},
+        }
+        match session.takePicture() {
+            Some(picture) => {
+                let file = writePng(picture);
+                this.common = file;
+                this.copy(edits: ui, CLIP_KIND_PNG, file);
             },
             None => {},
         }
         return Ok(());
     }
 
-    ## Puts text on the system's clipboard.
-    safe func copy(edits ui: Ui, text: list[int]): Result[void, UiError] {
-        let source = TextByteSource(length = text.len(), byteAt = func(i: int): int {
-            return text[i];
+    ## Puts data on the system's clipboard.
+    safe func copy(edits ui: Ui, kind: int, data: list[int]): void {
+        match this.offer(edits: ui, kind, data) {
+            Ok(_) => {},
+            # too long for Loup UI's store, which has room for half a megabyte and then keeps what it had
+            Err(problem) => {},
+        }
+    }
+
+    safe func offer(edits ui: Ui, kind: int, data: list[int]): Result[void, UiError] {
+        let source = TextByteSource(length = data.len(), byteAt = func(i: int): int {
+            return data[i];
         });
         clipBegin(edits: ui.core.stores.clip, edits: ui.core.elements.texts, 1, OPEN, NO_OBJECT, NO_SCHEMA)?;
-        clipAddBytes(edits: ui.core.stores.clip, edits: ui.core.elements.texts, CLIP_KIND_TEXT, source)?;
+        clipAddBytes(edits: ui.core.stores.clip, edits: ui.core.elements.texts, kind, source)?;
         clipCommit(edits: ui.core.stores.clip, edits: ui.core.elements.texts, ui.core.ports, ui.core.frame)?;
         return Ok(());
     }

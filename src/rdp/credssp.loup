@@ -8,10 +8,11 @@
 # which Windows needs to start the user's session.
 
 from base.session import (Login);
+from base.text import (utf16);
 from base.wire import (ProtocolError, utf8);
 from loup.crypto.hash.sha256 import (sha256);
 from rdp.der import (OCTETS, SEQUENCE, element, field, fieldOf, find, integer, numberOf);
-from rdp.ntlm import (Ntlm, utf16);
+from rdp.ntlm import (Ntlm);
 from tls.client import (sameBytes);
 
 const VERSION: int = 6;

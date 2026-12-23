@@ -1,0 +1,79 @@
+@mode(host.dual)
+
+# legacy.sha1: SHA-1 (FIPS 180-4). Remote Desktop's licences make their keys with it, mixed with MD5.
+#
+# SHA-1 is broken: two texts with the same digest can be made. Do not use it for anything new.
+
+from legacy.pad import (add32, rotateLeft);
+
+let CONSTANTS: list[int] = [0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6];
+
+func choose(round: int, x: int, y: int, z: int): int {
+    if (round == 0) {
+        return (x & y) | ((x ^ 0xffffffff) & z);
+    }
+    if (round == 2) {
+        return (x & y) | (x & z) | (y & z);
+    }
+    return x ^ y ^ z;
+}
+
+## `message`, a 1 bit, zeros, and the message's length in bits. Unlike in MD5 the high bytes come first.
+func filled(message: list[int]): list[int] {
+    var out = message;
+    out.push(0x80);
+    while (out.len() % 64 != 56) {
+        out.push(0);
+    }
+    let bits = message.len() * 8;
+    for (i in 0..8) {
+        out.push((bits >> (56 - 8 * i)) & 255);
+    }
+    return out;
+}
+
+## The eighty words that the block at `at` is stretched to.
+func schedule(data: list[int], at: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..16) {
+        let p = at + i * 4;
+        out.push((data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3]);
+    }
+    for (i in 16..80) {
+        out.push(rotateLeft(out[i - 3] ^ out[i - 8] ^ out[i - 14] ^ out[i - 16], 1));
+    }
+    return out;
+}
+
+## The 20-byte SHA-1 digest of `message`.
+pub func sha1(message: list[int]): list[int] {
+    var state: list[int] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let data = filled(message);
+    var at = 0;
+    while (at < data.len()) {
+        let w = schedule(data, at);
+        var a = state[0];
+        var b = state[1];
+        var c = state[2];
+        var d = state[3];
+        var e = state[4];
+        for (i in 0..80) {
+            let round = i // 20;
+            let sum = add32(add32(rotateLeft(a, 5), choose(round, b, c, d)), add32(e, CONSTANTS[round]) + w[i]);
+            e = d;
+            d = c;
+            c = rotateLeft(b, 30);
+            b = a;
+            a = sum;
+        }
+        state = [add32(state[0], a), add32(state[1], b), add32(state[2], c), add32(state[3], d), add32(state[4], e)];
+        at = at + 64;
+    }
+    var out: list[int] = [];
+    for (word in state) {
+        for (i in 0..4) {
+            out.push((word >> (24 - 8 * i)) & 255);
+        }
+    }
+    return out;
+}

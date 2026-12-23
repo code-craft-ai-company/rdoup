@@ -13,6 +13,7 @@ from loup.ui.backend.win32.backend import (WinConfig, WinLoop, winAcquire, winBa
     winRun, winRunResult);
 from loup.ui.text.atlas_bundled import (bundledFacePort);
 from app.app import (FRAMES_PER_TURN, Host, openApp);
+from files.windows import (windowsFiles);
 from link.windows import (windowsCalls, windowsRandom);
 
 const WIDTH: int = 1024;
@@ -27,7 +28,11 @@ safe func run(address: string): Result[void, UiError] {
         sockets = windowsCalls(runtime.net()),
         random = windowsRandom,
         store = winBackend().surface.storeSpan,
+        pictures = false,
+        audio = winBackend().audio,
         platform = Platform.Windows,
+        files = windowsFiles(runtime.fs()),
+        home = runtime.env("USERPROFILE").unwrap_or("."),
         folder = runtime.env("APPDATA").unwrap_or(".") + "/RDOUP"
     );
     unique var state = WinLoop();

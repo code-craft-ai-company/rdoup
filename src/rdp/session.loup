@@ -12,15 +12,21 @@
 
 from base.cursor import (Cursor);
 from base.framebuffer import (Area, Framebuffer);
+from base.local import (LocalComputer);
+from base.picture import (Picture);
 from base.queue import (ByteQueue);
 from base.session import (Key, Login, Phase, RemoteSession, LEFT_BUTTON, MIDDLE_BUTTON, RIGHT_BUTTON);
+from base.sound import (Sound);
 from base.wire import (ProtocolError, Reader, Writer, toHex);
 from loup.crypto.hash.sha256 import (sha256);
+from rdp.channel import (Channel);
 from rdp.clipboard import (ClipboardChannel);
 from rdp.connect import (PROTOCOL_HYBRID, attachUser, checkJoined, connectionRequest, dataFrame, erectDomain, joinChannel,
     readAttached, readConfirm, readSent, readSettings, sendTo, settingsRequest);
 from rdp.credssp import (CredSsp);
 from rdp.der import (measure);
+from rdp.drive import (DriveChannel);
+from rdp.licence import (LicenceTalk, SECURITY_LICENCE);
 from rdp.planar import (unpackPlanar);
 from rdp.pointer import (PointerShapes);
 from rdp.rle import (toPixel, unpackPlain, unpackRle);
@@ -28,14 +34,13 @@ from rdp.scancode import (EXTENDED, scanCodeOf, typesAsUs);
 from rdp.share import (CONFIRM_ACTIVE, CONTROL_COOPERATE, CONTROL_REQUEST, DATA, DATA_CONTROL, DATA_ERROR_INFO,
     DATA_FONT_LIST, DATA_FONT_MAP, DATA_POINTER, DATA_SYNCHRONIZE, DATA_UPDATE, DEACTIVATE_ALL, DEMAND_ACTIVE,
     LARGEST_UPDATE,
-    Licence, Offer, SECURITY_LICENCE, clientInfo, confirm, dataMessage, explainEnd, noLicence, readLicence, readOffer,
-    shareMessage);
+    Offer, clientInfo, confirm, dataMessage, explainEnd, readOffer, shareMessage);
+from rdp.sound import (SoundChannel);
 from tls.client import (TlsClient, TlsState);
 
 ## The keys that this class treats apart (Loup UI's codes).
 const KEY_SHIFT: int = 266;
 
-const NO_CHANNEL: int = -1;
 const UPDATE_BITMAP: int = 1;
 const COMPRESSED: int = 0x0001;
 const NO_HEADER: int = 0x0400;
@@ -65,9 +70,8 @@ enum Stage {
     SignIn,
     Settings,
     Attach,
-    JoinUser,
-    JoinScreen,
-    JoinClipboard,
+    ## Joining the channels, one by one.
+    Join,
     Licence,
     ## Waiting for the server to offer its desktop.
     Share,
@@ -75,6 +79,19 @@ enum Stage {
     Finish,
     Active,
     Over,
+}
+
+## A channel beside the screen's.
+class Beside {
+    pub let name: string;
+    pub let channel: Channel;
+    ## The server's number for it; 0 when the server does not have it.
+    pub var number: int = 0;
+
+    new(name: string, channel: Channel) {
+        this.name = name;
+        this.channel = channel;
+    }
 }
 
 pub class RdpSession implements RemoteSession {
@@ -94,8 +111,13 @@ pub class RdpSession implements RemoteSession {
     var protocol: int = 0;
     var user: int = 0;
     var channel: int = 0;
-    var clipboardChannel: int = NO_CHANNEL;
+    var beside: list[Beside] = [];
+    ## The channels that are not joined yet.
+    var toJoin: list[int] = [];
     let clipboard: ClipboardChannel;
+    let sound: SoundChannel;
+    let drive: DriveChannel;
+    let licence: LicenceTalk;
     var offer: Offer = Offer(shareId = 0, width = 0, height = 0, unicode = false, fastInput = false);
     ## The parts so far of an update that came in several.
     let parts: ByteQueue;
@@ -107,16 +129,24 @@ pub class RdpSession implements RemoteSession {
     ## The keys that were sent as characters, by their code: they must go up the same way.
     var asCharacters: list[Key] = [];
 
-    new(login: Login, random: fn(int): list[int], width: int, height: int) {
+    new(login: Login, local: LocalComputer, width: int, height: int) {
         this.login = login;
-        this.random = random;
+        this.random = local.random;
         # Windows takes even widths from 200 to 8192
         this.width = (if (width < 640) { 640 } else if (width > 8192) { 8192 } else { width }) // 4 * 4;
         this.height = if (height < 480) { 480 } else if (height > 8192) { 8192 } else { height };
         this.picture = Framebuffer();
         this.input = ByteQueue();
         this.parts = ByteQueue();
-        this.clipboard = ClipboardChannel();
+        this.clipboard = ClipboardChannel(local.pictures);
+        this.sound = SoundChannel();
+        this.drive = DriveChannel(local.folder);
+        this.licence = LicenceTalk(local.random, local.licences, login.user);
+        this.beside = [
+            Beside("cliprdr", this.clipboard),
+            Beside("rdpsnd", this.sound),
+            Beside("rdpdr", this.drive),
+        ];
         this.pointers = PointerShapes();
         this.output = connectionRequest("");
     }
@@ -278,9 +308,15 @@ pub class RdpSession implements RemoteSession {
         let message = content.slice(3, content.len());
         match this.stage {
             Stage.Settings => {
-                let channels = readSettings(message);
-                this.channel = channels[0];
-                this.clipboardChannel = if (channels.len() > 1) { channels[1] } else { NO_CHANNEL };
+                let numbers = readSettings(message);
+                this.channel = numbers[0];
+                this.toJoin = [numbers[0]];
+                for (i in 1..numbers.len()) {
+                    if (i <= this.beside.len() and numbers[i] != 0) {
+                        this.beside[i - 1].number = numbers[i];
+                        this.toJoin.push(numbers[i]);
+                    }
+                }
                 this.send(dataFrame(erectDomain()));
                 this.send(dataFrame(attachUser()));
                 this.stage = Stage.Attach;
@@ -288,34 +324,24 @@ pub class RdpSession implements RemoteSession {
             Stage.Attach => {
                 this.user = readAttached(message);
                 this.send(dataFrame(joinChannel(this.user, this.user)));
-                this.stage = Stage.JoinUser;
+                this.stage = Stage.Join;
             },
-            Stage.JoinUser => {
+            Stage.Join => {
                 checkJoined(message);
-                this.send(dataFrame(joinChannel(this.user, this.channel)));
-                this.stage = Stage.JoinScreen;
-            },
-            Stage.JoinScreen => {
-                checkJoined(message);
-                if (this.clipboardChannel != NO_CHANNEL) {
-                    this.send(dataFrame(joinChannel(this.user, this.clipboardChannel)));
-                    this.stage = Stage.JoinClipboard;
+                if (this.toJoin.len() > 0) {
+                    this.send(dataFrame(joinChannel(this.user, this.toJoin[0])));
+                    this.toJoin = this.toJoin.slice(1, this.toJoin.len());
                 } else {
                     this.startSession();
                 }
-            },
-            Stage.JoinClipboard => {
-                checkJoined(message);
-                this.startSession();
             },
             _ => {
                 match readSent(message) {
                     Some(sent) => {
                         if (sent.channel == this.channel) {
                             this.readChannel(sent.data);
-                        } else if (sent.channel == this.clipboardChannel) {
-                            this.clipboard.receive(sent.data);
-                            this.sendClipboard();
+                        } else {
+                            this.readBeside(sent.channel, sent.data);
                         }
                     },
                     None => {
@@ -333,10 +359,24 @@ pub class RdpSession implements RemoteSession {
         this.current = Phase.Opening(step = "Starting the session");
     }
 
-    ## Sends what the clipboard has to say.
-    safe modifier func sendClipboard(): void {
-        for (piece in this.clipboard.takeOutput()) {
-            this.send(dataFrame(sendTo(this.user, this.clipboardChannel, piece)));
+    ## Data on one of the channels beside the screen's.
+    safe modifier func readBeside(number: int, data: list[int]): void {
+        for (one in this.beside) {
+            if (one.number == number) {
+                one.channel.receive(data);
+            }
+        }
+        this.sendBeside();
+    }
+
+    ## Sends what those channels have to say.
+    safe modifier func sendBeside(): void {
+        for (one in this.beside) {
+            for (piece in one.channel.takeOutput()) {
+                if (one.number != 0) {
+                    this.send(dataFrame(sendTo(this.user, one.number, piece)));
+                }
+            }
         }
     }
 
@@ -417,7 +457,11 @@ pub class RdpSession implements RemoteSession {
     }
 
     safe modifier func sendSettings(): void {
-        this.send(dataFrame(settingsRequest(this.width, this.height, this.protocol)));
+        var names: list[string] = [];
+        for (one in this.beside) {
+            names.push(one.name);
+        }
+        this.send(dataFrame(settingsRequest(this.width, this.height, this.protocol, names)));
         this.stage = Stage.Settings;
         this.current = Phase.Opening(step = "Exchanging settings");
     }
@@ -428,13 +472,12 @@ pub class RdpSession implements RemoteSession {
         match this.stage {
             Stage.Licence => {
                 if (data.len() >= 4 and (data[0] & SECURITY_LICENCE) != 0) {
-                    match readLicence(data) {
-                        Licence.Granted => {
-                            this.stage = Stage.Share;
-                        },
-                        Licence.Asked => {
-                            this.sendShared(noLicence());
-                        },
+                    this.licence.receive(data);
+                    for (message in this.licence.takeOutput()) {
+                        this.sendShared(message);
+                    }
+                    if (this.licence.isOver()) {
+                        this.stage = Stage.Share;
                     }
                     return;
                 }
@@ -644,9 +687,26 @@ pub class RdpSession implements RemoteSession {
         safe {
             this.clipboard.offerText(text);
             if (this.isActive()) {
-                this.sendClipboard();
+                this.sendBeside();
             }
         }
+    }
+
+    pub modifier func offerPicture(picture: Picture): void {
+        safe {
+            this.clipboard.offerPicture(picture);
+            if (this.isActive()) {
+                this.sendBeside();
+            }
+        }
+    }
+
+    pub modifier func takePicture(): Option[Picture] {
+        var picture: Option[Picture] = None;
+        safe {
+            picture = this.clipboard.takePicture();
+        }
+        return picture;
     }
 
     pub modifier func takeCursor(): Option[Cursor] {
@@ -663,6 +723,20 @@ pub class RdpSession implements RemoteSession {
             text = this.clipboard.takeText();
         }
         return text;
+    }
+
+    pub modifier func takeSound(): list[Sound] {
+        var sound: list[Sound] = [];
+        safe {
+            sound = this.sound.takeSound();
+        }
+        return sound;
+    }
+
+    pub modifier func finish(): void {
+        safe {
+            this.drive.close();
+        }
     }
 
     pub modifier func key(key: Key, down: bool): void {

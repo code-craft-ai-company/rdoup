@@ -1,20 +1,16 @@
 @mode(host.dual)
 
-# rdp.clipboard: text copied on one side and pasted on the other (MS-RDPECLIP).
+# rdp.clipboard: text and pictures copied on one side and pasted on the other (MS-RDPECLIP).
 #
 # The clipboard has a channel of its own beside the screen's. Copying sends only a list of the formats on offer; the
-# data follows when the other side asks. RDOUP asks at once, because the local system may want it at any time.
-#
-# A channel's messages may be cut in pieces, each with the size of the whole and two flags for the first and the last.
+# data follows when the other side asks. RDOUP asks at once, because the local system may want it at any time. Of a copy
+# that is both text and a picture, such as a table of numbers, it takes the text.
 
-from base.queue import (ByteQueue);
+from base.picture import (Picture);
 from base.text import (codePoints, fromUtf16, toUtf16, toUtf8, withReturns, withoutReturns);
 from base.wire import (ProtocolError, Reader, Writer);
-
-const FIRST_PIECE: int = 1;
-const LAST_PIECE: int = 2;
-const SHOW_PROTOCOL: int = 0x10;
-const PIECE_SIZE: int = 1600;
+from rdp.channel import (Channel, Pieces);
+from rdp.dib import (fromDib, toDib);
 
 const MONITOR_READY: int = 1;
 const FORMAT_LIST: int = 2;
@@ -27,44 +23,78 @@ const OK: int = 1;
 const FAILED: int = 2;
 
 const LONG_NAMES: int = 2;
-## The Windows clipboard format of text in UTF-16.
+## The Windows clipboard's formats: a picture, and text in UTF-16.
+const BITMAP: int = 8;
 const UNICODE_TEXT: int = 13;
-## More than this is not passed on, in bytes.
-pub const LARGEST_TEXT: int = 4000000;
+const NO_FORMAT: int = 0;
+## The longest message, which leaves room for the largest picture at 32 bits a pixel.
+const LARGEST_MESSAGE: int = 36000000;
+## The largest picture, in pixels: a screen of 3840 by 2160 and a little more.
+pub const LARGEST_PICTURE: int = 8500000;
 
-pub class ClipboardChannel {
-    ## The pieces so far of a message.
-    let input: ByteQueue;
-    var output: list[list[int]] = [];
+let SPARE: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+## What a side has copied.
+enum Copied {
+    Nothing,
+    ## In UTF-8.
+    Words(text: list[int]),
+    Image(picture: Picture),
+}
+
+pub class ClipboardChannel implements Channel {
+    let pieces: Pieces;
+    ## Whether this computer's clipboard can hold a picture.
+    let pictures: bool;
     var ready: bool = false;
     ## Whether the server puts whole names in its lists of formats, or 32 bytes of each.
     var longNames: bool = false;
-    ## The local text, in UTF-8.
-    var local: Option[list[int]] = None;
-    ## Text from the server that the program has not taken yet.
-    var remote: Option[list[int]] = None;
+    var local: Copied = Copied.Nothing;
+    ## The format of the data that was asked for.
+    var asked: int = NO_FORMAT;
+    ## What came from the server and the program has not taken yet.
+    var remoteText: Option[list[int]] = None;
+    var remotePicture: Option[Picture] = None;
 
-    new() {
-        this.input = ByteQueue();
+    new(pictures: bool) {
+        this.pictures = pictures;
+        this.pieces = Pieces(LARGEST_MESSAGE);
     }
 
     ## The pieces to send on the channel.
     pub modifier func takeOutput(): list[list[int]] {
-        let out = this.output;
-        this.output = [];
+        var out: list[list[int]] = [];
+        safe {
+            out = this.pieces.takeOutput();
+        }
         return out;
     }
 
     ## Text copied on the server since the last call.
     pub modifier func takeText(): Option[list[int]] {
-        let text = this.remote;
-        this.remote = None;
+        let text = this.remoteText;
+        this.remoteText = None;
         return text;
     }
 
-    ## Something was copied on this side.
+    ## A picture copied on the server since the last call.
+    pub modifier func takePicture(): Option[Picture] {
+        let picture = this.remotePicture;
+        this.remotePicture = None;
+        return picture;
+    }
+
+    ## Text was copied on this side.
     pub modifier func offerText(text: list[int]): void {
-        this.local = Some(text);
+        this.offer(Copied.Words(text));
+    }
+
+    pub modifier func offerPicture(picture: Picture): void {
+        this.offer(Copied.Image(picture));
+    }
+
+    modifier func offer(copied: Copied): void {
+        this.local = copied;
         if (this.ready) {
             this.sendFormats();
         }
@@ -72,27 +102,13 @@ pub class ClipboardChannel {
 
     ## Takes a piece of a message.
     pub modifier func receive(piece: list[int]): void {
-        let reader = Reader(piece);
-        var flags = 0;
         safe {
-            if (reader.u32le() > LARGEST_TEXT) {
-                throw ProtocolError("the server sent too much for the clipboard");
+            match this.pieces.add(piece) {
+                Some(message) => {
+                    this.readMessage(message);
+                },
+                None => {},
             }
-            flags = reader.u32le();
-            if ((flags & FIRST_PIECE) != 0) {
-                this.input.takeAll();
-            }
-            this.input.put(reader.rest());
-            if (this.input.available() > LARGEST_TEXT) {
-                throw ProtocolError("the server sent too much for the clipboard");
-            }
-        }
-        if ((flags & LAST_PIECE) != 0) {
-            var message: list[int] = [];
-            safe {
-                message = this.input.takeAll();
-            }
-            this.readMessage(message);
         }
     }
 
@@ -110,15 +126,29 @@ pub class ClipboardChannel {
                 this.sendFormats();
             } else if (kind == FORMAT_LIST) {
                 this.send(FORMAT_LIST_ANSWER, OK, []);
-                if (this.offersText(content)) {
-                    this.send(DATA_REQUEST, 0, [UNICODE_TEXT, 0, 0, 0]);
+                this.asked = this.bestFormat(content);
+                if (this.asked != NO_FORMAT) {
+                    this.send(DATA_REQUEST, 0, [this.asked, 0, 0, 0]);
                 }
             } else if (kind == DATA_REQUEST) {
                 this.answerRequest(Reader(content).u32le());
             } else if (kind == DATA_ANSWER and (flags & OK) != 0) {
-                this.remote = Some(toUtf8(withoutReturns(fromUtf16(content))));
+                this.takeData(content);
             }
         }
+    }
+
+    modifier func takeData(content: list[int]): void {
+        if (this.asked == UNICODE_TEXT) {
+            this.remoteText = Some(toUtf8(withoutReturns(fromUtf16(content))));
+        } else if (this.asked == BITMAP) {
+            try {
+                this.remotePicture = Some(fromDib(content, LARGEST_PICTURE));
+            } catch (ProtocolError as problem) {
+                # a kind of picture that RDOUP does not know is not worth losing the connection for
+            }
+        }
+        this.asked = NO_FORMAT;
     }
 
     safe modifier func readCapabilities(content: list[int]): void {
@@ -132,16 +162,17 @@ pub class ClipboardChannel {
         this.send(CAPABILITIES, 0, [1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, LONG_NAMES, 0, 0, 0]);
     }
 
-    ## Tells the server what this side has: text, or nothing.
+    ## Tells the server what this side has.
     modifier func sendFormats(): void {
-        let has = match this.local {
-            Some(text) => true,
-            None => false,
+        let format = match this.local {
+            Copied.Nothing => NO_FORMAT,
+            Copied.Words(text) => UNICODE_TEXT,
+            Copied.Image(picture) => BITMAP,
         };
         var content: list[int] = [];
-        if (has) {
+        if (format != NO_FORMAT) {
             # the format's number and an empty name
-            content = [UNICODE_TEXT, 0, 0, 0, 0, 0];
+            content = [format, 0, 0, 0, 0, 0];
             while (not this.longNames and content.len() < 36) {
                 content.push(0);
             }
@@ -149,13 +180,18 @@ pub class ClipboardChannel {
         this.send(FORMAT_LIST, 0, content);
     }
 
-    ## Whether a list of formats has text in it.
-    func offersText(content: list[int]): bool {
+    ## Which format to ask for, of a list of them.
+    func bestFormat(content: list[int]): int {
         let reader = Reader(content);
+        var best = NO_FORMAT;
         safe {
             while (reader.remaining() >= 6) {
-                if (reader.u32le() == UNICODE_TEXT) {
-                    return true;
+                let format = reader.u32le();
+                if (format == UNICODE_TEXT) {
+                    return format;
+                }
+                if (format == BITMAP and this.pictures) {
+                    best = format;
                 }
                 if (this.longNames) {
                     while (reader.remaining() >= 2 and reader.u16le() != 0) {}
@@ -164,23 +200,30 @@ pub class ClipboardChannel {
                 }
             }
         }
-        return false;
+        return best;
     }
 
     modifier func answerRequest(format: int): void {
         match this.local {
-            Some(text) => {
+            Copied.Words(text) => {
                 if (format == UNICODE_TEXT) {
                     this.send(DATA_ANSWER, OK, toUtf16(withReturns(codePoints(text))) + [0, 0]);
                     return;
                 }
             },
-            None => {},
+            Copied.Image(picture) => {
+                if (format == BITMAP) {
+                    # xrdp loses the last fourteen bytes
+                    this.send(DATA_ANSWER, OK, toDib(picture) + SPARE);
+                    return;
+                }
+            },
+            Copied.Nothing => {},
         }
         this.send(DATA_ANSWER, FAILED, []);
     }
 
-    ## Queues a message, cut in pieces.
+    ## Queues a message.
     modifier func send(kind: int, flags: int, content: list[int]): void {
         let message = Writer();
         safe {
@@ -189,20 +232,8 @@ pub class ClipboardChannel {
             message.u32le(content.len());
             message.put(content);
         }
-        let data = message.bytes();
-        var at = 0;
-        while (at < data.len()) {
-            let end = if (at + PIECE_SIZE < data.len()) { at + PIECE_SIZE } else { data.len() };
-            let first = if (at == 0) { FIRST_PIECE } else { 0 };
-            let last = if (end == data.len()) { LAST_PIECE } else { 0 };
-            let piece = Writer();
-            safe {
-                piece.u32le(data.len());
-                piece.u32le(first | last | SHOW_PROTOCOL);
-                piece.put(data.slice(at, end));
-            }
-            this.output.push(piece.bytes());
-            at = end;
+        safe {
+            this.pieces.send(message.bytes());
         }
     }
 }

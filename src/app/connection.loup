@@ -85,6 +85,7 @@ pub class Connection {
         safe {
             this.link.close();
         }
+        this.session.finish();
         this.ended = Some("closed");
     }
 }

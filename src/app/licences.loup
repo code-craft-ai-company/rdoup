@@ -1,0 +1,62 @@
+@mode(host.native)
+
+# app.licences: keeps Remote Desktop licences in files, one for each, beside RDOUP's other files.
+
+from io.fs import (createDir, exists, isDir, readBytes, writeBytes);
+from base.licences import (LicenceStore);
+
+const NUMBER_FILE: string = "computer-number";
+const NUMBER_SIZE: int = 16;
+
+pub class LicenceFiles implements LicenceStore {
+    let folder: string;
+    let random: fn(int): list[int];
+
+    new(folder: string, random: fn(int): list[int]) {
+        this.folder = folder + "/licences";
+        this.random = random;
+    }
+
+    pub func computerNumber(): list[int] {
+        match this.find(NUMBER_FILE) {
+            Some(number) => {
+                if (number.len() == NUMBER_SIZE) {
+                    return number;
+                }
+            },
+            None => {},
+        }
+        let makeRandom = this.random;
+        let number = makeRandom(NUMBER_SIZE);
+        this.keep(NUMBER_FILE, number);
+        return number;
+    }
+
+    pub func find(name: string): Option[list[int]] {
+        let path = this.folder + "/" + name;
+        try {
+            if (exists(path)) {
+                let content = readBytes(path);
+                var out: list[int] = [];
+                for (i in 0..content.len()) {
+                    out.push(content[i]);
+                }
+                return Some(out);
+            }
+        } catch (IoError as problem) {
+            # a file that cannot be read is no licence
+        }
+        return None;
+    }
+
+    pub func keep(name: string, licence: list[int]): void {
+        try {
+            if (not isDir(this.folder)) {
+                createDir(this.folder);
+            }
+            writeBytes(this.folder + "/" + name, bytesFromInts(licence));
+        } catch (IoError as problem) {
+            # the connection works all the same; the next one asks for another licence
+        }
+    }
+}

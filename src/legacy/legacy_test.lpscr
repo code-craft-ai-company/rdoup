@@ -8,6 +8,7 @@ from legacy.des import (desEncrypt);
 from legacy.md4 import (md4);
 from legacy.md5 import (md5, hmacMd5);
 from legacy.rc4 import (Rc4);
+from legacy.sha1 import (sha1);
 
 func test_des_standard_vector(): void {
     let out = desEncrypt(fromHex("133457799bbcdff1"), fromHex("0123456789abcdef"));
@@ -30,6 +31,12 @@ func test_md4_rfc1320(): void {
 func test_md5_rfc1321(): void {
     expectEq(toHex(md5([])), "d41d8cd98f00b204e9800998ecf8427e", "empty");
     expectEq(toHex(md5(utf8("message digest"))), "f96b697d7cb7938d525a2f31aaf161d0", "message digest");
+}
+
+func test_sha1_fips180(): void {
+    expectEq(toHex(sha1(utf8("abc"))), "a9993e364706816aba3e25717850c26c9cd0d89d", "abc");
+    let long = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    expectEq(toHex(sha1(utf8(long))), "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "two blocks");
 }
 
 func test_hmac_md5_rfc2202(): void {

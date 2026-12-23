@@ -9,8 +9,10 @@
 from base.cursor import (Cursor, CursorPicture);
 from base.framebuffer import (Framebuffer, Area, rgb);
 from base.inflate import (Inflater);
+from base.picture import (Picture);
 from base.queue import (ByteQueue);
 from base.session import (RemoteSession, Phase, Login, Key, LEFT_BUTTON, RIGHT_BUTTON, MIDDLE_BUTTON);
+from base.sound import (Sound);
 from base.text import (codePoints, toUtf8);
 from base.wire import (Reader, Writer, ProtocolError, utf8, printable);
 from vnc.auth import (vncResponse, readAppleOffer, appleResponse);
@@ -617,6 +619,20 @@ pub class VncSession implements RemoteSession {
         this.copied = None;
         return text;
     }
+
+    ## The VNC servers that RDOUP was tried with copy text only.
+    pub func offerPicture(picture: Picture): void {}
+
+    pub func takePicture(): Option[Picture] {
+        return None;
+    }
+
+    ## VNC has no sound.
+    pub modifier func takeSound(): list[Sound] {
+        return [];
+    }
+
+    pub modifier func finish(): void {}
 }
 
 ## A pointer's shape: its pixels, 4 bytes each with blue first, and a mask with a bit for each pixel that is drawn. The

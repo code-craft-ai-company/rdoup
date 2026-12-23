@@ -1,0 +1,74 @@
+@mode(host.scripted)
+
+# Compression and picture files. The PNG files here were made by another program.
+
+from debug.assert import (expect, expectEq, expectThrows);
+from base.deflate import (Deflater, adler32);
+from base.inflate import (Inflater);
+from base.picture import (Picture);
+from base.png import (crc32, readPng, writePng);
+from base.wire import (fromHex, utf8);
+
+func test_checksums(): void {
+    expectEq(crc32(utf8("123456789")), 0xcbf43926, "the usual check of CRC-32");
+    expectEq(adler32(utf8("Wikipedia")), 0x11e60398, "a known Adler-32");
+}
+
+safe func roundTrip(data: list[int], most: int, why: string): void {
+    let packed = Deflater(data).finish();
+    expect(packed.len() <= most, why + ": small enough");
+    let inflater = Inflater();
+    expect(inflater.inflate(packed, data.len()) == data, why + ": the same again");
+}
+
+safe func test_deflate(): void {
+    roundTrip([], 9, "nothing");
+    roundTrip(utf8("a"), 10, "one byte");
+    var same: list[int] = [];
+    for (i in 0..5000) {
+        same.push(7);
+    }
+    roundTrip(same, 60, "one byte many times");
+    var mixed: list[int] = [];
+    var state = 1;
+    for (i in 0..5000) {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        # noise, with some of it repeated from far back
+        mixed.push(if (i > 3000 and i % 900 < 500) { mixed[i - 2900] } else { (state >> 16) & 255 });
+    }
+    roundTrip(mixed, 5400, "noise");
+}
+
+func test_png_with_transparency(): void {
+    let file = fromHex("89504e470d0a1a0a0000000d49484452000000050000000308060000005b36c5f80000001b49444154789c63646038f19f8b"
+        + "8181010937b23068306000ac8200922202ca15d73adb0000000049454e44ae426082");
+    let picture = readPng(file, 15);
+    expectEq(picture.width, 5, "width");
+    expect(picture.pixels == [
+        0xc8, 0xa00c8, 0x1400c8, 0x1e00c8, 0x937fe3,
+        0x28c8, 0xa28c8, 0x1428c8, 0x1e28c8, 0x9393e3,
+        0x50c8, 0xa50c8, 0x1450c8, 0x1e50c8, 0x93a7e3
+    ], "the last column is mixed with white");
+    expectThrows(func(): void {
+        readPng(file, 14);
+    }, "larger than allowed");
+    expectThrows(func(): void {
+        readPng(file.slice(0, 60), 15);
+    }, "cut off");
+}
+
+func test_png_with_palette(): void {
+    let picture = readPng(fromHex("89504e470d0a1a0a0000000d4948445200000003000000020203000000e01a8e890000000c504c5445ff000000ff000000ff"
+        + "0909095c717e860000000c49444154789c63906098000000dc00a96ce7c0230000000049454e44ae426082"), 100);
+    expect(picture.pixels == [0xff0000, 0x00ff00, 0x0000ff, 0x0000ff, 0x00ff00, 0xff0000], "two bits a pixel");
+}
+
+func test_png_there_and_back(): void {
+    var pixels: list[int] = [];
+    for (i in 0..77) {
+        pixels.push((i * 2654435) & 0xffffff);
+    }
+    let picture = Picture(width = 11, height = 7, pixels = pixels);
+    let again = readPng(writePng(picture), 77);
+    expect(again.width == 11 and again.height == 7 and again.pixels == pixels, "the same picture");
+}

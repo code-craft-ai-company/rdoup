@@ -4,14 +4,21 @@
 
 from debug.assert import (expect, expectEq, expectThrows);
 from base.cursor import (Cursor, INVERT);
+from base.folder import (Entry, Refusal, SharedFolder);
+from base.licences import (LicenceStore);
+from base.text import (utf16);
 from base.wire import (ProtocolError, toHex, fromHex, utf8);
+from loup.crypto.hash.sha256 import (sha256);
 from rdp.clipboard import (ClipboardChannel);
+from rdp.drive import (DriveChannel, fits);
 from rdp.der import (element, field, fieldOf, find, integer, numberOf);
-from rdp.ntlm import (passwordKey, proveV2, utf16);
+from rdp.ntlm import (passwordKey, proveV2);
+from rdp.licence import (LicenceTalk);
 from rdp.planar import (unpackPlanar);
 from rdp.pointer import (POINTER_AGAIN, POINTER_COLOUR, PointerShapes, unpackPointer);
 from rdp.rle import (toPixel, unpackPlain, unpackRle);
 from rdp.scancode import (EXTENDED, scanCodeOf, typesAsUs);
+from rdp.sound import (SoundChannel);
 
 # One picture (see `pictureAt`), as FreeRDP 2.11 compresses it in each way.
 const WIDTH: int = 24;
@@ -49,6 +56,18 @@ const PLAIN_PLANES: string = "20c0c0c0c0c0c0c0ffc0c0c0c0c0c0c0c0c05e83a8cdf2173c
     + "80808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080"
     + "8080808080808080808080808080808080808080808080808080808080808080808080808080808000";
 
+# A server's part in the talk about licences, made with a program that the FreeRDP client understands too.
+const LICENCE_REQUEST: string = "8000000001034a01000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0100060004000000"
+    + "430000000800000041003000320000000d000400010000000300f80001000000010000000100000006009c0052534131"
+    + "88000000000400007f000000010001000f7c920000000000000000000000000000000000000000000000000000000000"
+    + "000000000000000000000000000000000000000000000000000000000000902f30270000000000000000000000000000"
+    + "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c90"
+    + "000000000000000008004800000000000000000000000000000000000000000000000000000000000000000000000000"
+    + "000000000000000000000000000000000000000000000000000000000000000000000000010000000e0002006d00";
+const LICENCE_RIDDLE: string = "800000000203220000000000000006005c0c155fb1052ac1bf716258d1dbde474f5d34a61e54";
+const LICENCE_ISSUED: string = "800000000303420009002a002f65773bdf6095204e39d3eff72f53dcef94e977a3d06c3897c0e95bb38c43252f5782c7"
+    + "a7c4570bb5df4a355becee5acc278176958f275448a6";
+
 func repeated(byte: int, count: int): list[int] {
     var out: list[int] = [];
     for (i in 0..count) {
@@ -77,7 +96,7 @@ safe func sent(edits channel: ClipboardChannel): string {
 }
 
 safe func test_clipboard_from_here(): void {
-    let channel = ClipboardChannel();
+    let channel = ClipboardChannel(true);
     channel.offerText(utf8("a\nb"));
     expectEq(sent(edits: channel), "", "nothing before the server is ready");
     give(edits: channel, "0700000010000000010000000100 0c00020000000200 0000".replace(" ", ""));
@@ -91,7 +110,7 @@ safe func test_clipboard_from_here(): void {
 }
 
 safe func test_clipboard_from_there(): void {
-    let channel = ClipboardChannel();
+    let channel = ClipboardChannel(true);
     give(edits: channel, "0700000010000000010000000100 0c00020000000200 0000".replace(" ", ""));
     # two formats: one with the name "x", and text
     give(edits: channel, "020000000e00000000c0000078000000 0d0000000000".replace(" ", ""));
@@ -110,6 +129,37 @@ safe func test_clipboard_from_there(): void {
         },
     }
     expect(channel.takeText().is_none(), "only once");
+}
+
+safe func test_clipboard_pictures(): void {
+    let channel = ClipboardChannel(true);
+    give(edits: channel, "0700000010000000010000000100 0c00020000000200 0000".replace(" ", ""));
+    # two pixels, red and white, at 32 bits
+    let bitmap = "2800000002000000010000000100200000000000000000000000000000000000 0000000000000000"
+        + "0000ff00ffffffff";
+    give(edits: channel, "02000000060000000800 00000000".replace(" ", ""));
+    expectEq(sent(edits: channel), "0300010000000000 040000000400000008000000 ", "accepted, and asked for");
+    give(edits: channel, ("0500010030000000" + bitmap).replace(" ", ""));
+    match channel.takePicture() {
+        Some(picture) => {
+            expect(picture.width == 2 and picture.height == 1, "its size");
+            expect(picture.pixels == [0xff0000, 0xffffff], "its colours");
+            channel.offerPicture(picture);
+        },
+        None => {
+            expect(false, "the picture is there");
+        },
+    }
+    give(edits: channel, "0100000000000000");
+    sent(edits: channel);
+    give(edits: channel, "040000000400000008000000");
+    expectEq(sent(edits: channel), ("050001003e000000"
+        + "28000000020000000100000001001800 00000000080000000000000000000000 0000000000000000"
+        + "0000ffffffff0000" + "00000000000000" + "00000000000000").replace(" ", "") + " ", "the same picture back, at 24 bits");
+    let textOnly = ClipboardChannel(false);
+    give(edits: textOnly, "0700000010000000010000000100 0c00020000000200 0000".replace(" ", ""));
+    give(edits: textOnly, "02000000060000000800 00000000".replace(" ", ""));
+    expectEq(sent(edits: textOnly), "0300010000000000 ", "not asked for where it has no use");
 }
 
 func test_pointer_shapes(): void {
@@ -260,4 +310,274 @@ func test_scan_codes(): void {
     expectEq(scanCodeOf(271), 0, "no key");
     expect(typesAsUs(49, 33, true), "Shift+1 is !");
     expect(not typesAsUs(49, 34, true), "but not on every layout");
+}
+
+## A sound message as the server sends it, in one piece.
+safe func play(edits channel: SoundChannel, message: string): void {
+    let data = fromHex(message);
+    channel.receive([data.len(), 0, 0, 0, 3, 0, 0, 0] + data);
+}
+
+safe func heard(edits channel: SoundChannel): string {
+    var out = "";
+    for (sound in channel.takeSound()) {
+        out = out + i"{$ sound.rate $}/{$ sound.channels $} {$ sound.samples $} ";
+    }
+    return out;
+}
+
+safe func answers(edits channel: SoundChannel): string {
+    var out = "";
+    for (piece in channel.takeOutput()) {
+        out = out + toHex(piece.slice(8, piece.len())) + " ";
+    }
+    return out;
+}
+
+safe func test_sound(): void {
+    let channel = SoundChannel();
+    # two formats: one that needs a decoder, with two bytes of its own, and stereo at 44100 with 16 bits
+    let packed = "1100 0200 44ac0000 00000000 0008 0400 0200 aabb";
+    let plain = "0100 0200 44ac0000 10b10200 0400 1000 0000";
+    play(edits: channel, "07003a00 00000000 00000000 00000000 0000 0200 00 0800 00" + packed + plain);
+    expectEq(answers(edits: channel), ("07002600 01000000 00000000 00000000 0000 0100 00 0800 00" + plain).replace(" ", "")
+        + " 0c00040002000000 ", "one format, in high quality");
+    play(edits: channel, "06000800 3412 0800 00000000");
+    expectEq(answers(edits: channel), "0600040034120800 ", "the trial goes back");
+    play(edits: channel, "0d001000 0100 0000 07 000000 00000000 0100ffff");
+    expectEq(heard(edits: channel), "44100/2 [1, -1] ", "a block in one message");
+    expectEq(answers(edits: channel), "0500040001000700 ", "confirmed by its number");
+    # the older form: the block's first four bytes come with its head
+    play(edits: channel, "02001000 0200 0000 08 000000 01000200");
+    expectEq(heard(edits: channel), "", "not whole yet");
+    play(edits: channel, "00000000 03000080");
+    expectEq(heard(edits: channel), "44100/2 [1, 2, 3, -32768] ", "both halves");
+    expectEq(answers(edits: channel), "0500040002000800 ", "confirmed");
+}
+
+## A folder that exists only here: the file "a.txt" with four bytes, and an empty folder "sub".
+class PretendFolder implements SharedFolder {
+    var said: list[string] = [];
+
+    pub modifier func takeSaid(): string {
+        let out = this.said.join(", ");
+        this.said = [];
+        return out;
+    }
+
+    modifier func did(what: string): Result[void, Refusal] {
+        this.said.push(what);
+        return Ok(());
+    }
+
+    pub func look(path: list[string]): Option[Entry] {
+        if (path == ["a.txt"]) {
+            return Some(Entry(name = "a.txt", directory = false, size = 4, changed = 0));
+        }
+        return if (path == [] or path == ["sub"]) {
+            Some(Entry(name = "sub", directory = true, size = 0, changed = 0))
+        } else {
+            None
+        };
+    }
+
+    pub func list(path: list[string]): Result[list[Entry], Refusal] {
+        var out: list[Entry] = [];
+        if (path == []) {
+            out.push(Entry(name = "a.txt", directory = false, size = 4, changed = 1000000000));
+            out.push(Entry(name = "sub", directory = true, size = 0, changed = 0));
+        }
+        return Ok(out);
+    }
+
+    pub modifier func open(path: list[string], writing: bool): Result[int, Refusal] {
+        this.said.push(i"open {$ path $} {$ writing $}");
+        return Ok(7);
+    }
+
+    pub modifier func create(path: list[string]): Result[int, Refusal] {
+        this.said.push(i"create {$ path $}");
+        return Ok(8);
+    }
+
+    pub modifier func read(file: int, offset: int, count: int): Result[list[int], Refusal] {
+        this.said.push(i"read {$ file $} {$ offset $} {$ count $}");
+        return Ok([1, 2]);
+    }
+
+    pub modifier func write(file: int, offset: int, data: list[int]): Result[void, Refusal] {
+        return this.did(i"write {$ file $} {$ offset $} {$ data $}");
+    }
+
+    pub modifier func resize(file: int, size: int): Result[void, Refusal] {
+        return this.did(i"resize {$ file $} {$ size $}");
+    }
+
+    pub modifier func close(file: int): void {
+        this.said.push(i"close {$ file $}");
+    }
+
+    pub modifier func createFolder(path: list[string]): Result[void, Refusal] {
+        return this.did(i"folder {$ path $}");
+    }
+
+    pub modifier func remove(path: list[string]): Result[void, Refusal] {
+        return this.did(i"remove {$ path $}");
+    }
+
+    pub modifier func rename(path: list[string], target: list[string]): Result[void, Refusal] {
+        return this.did(i"rename {$ path $} {$ target $}");
+    }
+}
+
+## Asks the drive something: a request for the file `id`, of a kind, with what follows. The answer, from its status on.
+safe func ask(edits drive: DriveChannel, id: int, kind: int, more: list[int]): string {
+    let head = fromHex("7244 5249 01000000");
+    let part = if (kind == 12) { 1 } else { 0 };
+    let message = head + [id, 0, 0, 0, 99, 0, 0, 0, kind, 0, 0, 0, part, 0, 0, 0] + more;
+    drive.receive([message.len(), 0, 0, 0, 3, 0, 0, 0] + message);
+    var out = "";
+    for (piece in drive.takeOutput()) {
+        # after the piece's head, the message's, the drive's number and the request's
+        out = out + toHex(piece.slice(20, piece.len()));
+    }
+    return out;
+}
+
+## The request to open a path: with the right to write or without, how, and with which options.
+func opening(path: string, writing: bool, way: int, options: int): list[int] {
+    let name = utf16(path) + [0, 0];
+    let rights = if (writing) { [2, 0, 0, 0] } else { [1, 0, 0, 0] };
+    let zeros = fromHex("00000000 00000000 00000000 00000000");
+    return rights + zeros + [way, 0, 0, 0, options & 255, options >> 8, 0, 0, name.len(), 0, 0, 0] + name;
+}
+
+safe func hello(edits drive: DriveChannel): string {
+    var out = "";
+    # the server's hello; its abilities, one of which is to tell when the user signs in; its yes; and the sign-in
+    let general = "0100 2c00 02000000 00000000 00000000 0100 0c00 ffff0000 00000000 04000000 00000000 00000000 00000000";
+    for (text in ["7244 6e49 0100 0c00 05000000", "7244 5053 0100 0000" + general, "7244 4343 0100 0c00 05000000",
+            "7244 4c55"]) {
+        let message = fromHex(text);
+        drive.receive([message.len(), 0, 0, 0, 3, 0, 0, 0] + message);
+        for (piece in drive.takeOutput()) {
+            out = out + toHex(piece.slice(8, piece.len())).slice(0, 24) + " ";
+        }
+        out = out + "| ";
+    }
+    return out;
+}
+
+safe func test_drive_introductions(): void {
+    let folder = PretendFolder();
+    expectEq(hello(edits: DriveChannel(Some(folder))), "7244434301000c0005000000 72444e430100000000000000 | "
+        + "724450430200000001002c00 | | 724441440100000008000000 | ", "one drive, once the user has signed in");
+    expectEq(hello(edits: DriveChannel(None)), "7244434301000c0005000000 72444e430100000000000000 | "
+        + "724450430200000001002c00 | | 7244414400000000 | ", "no drive without a folder");
+}
+
+safe func test_drive_files(): void {
+    let folder = PretendFolder();
+    let drive = DriveChannel(Some(folder));
+    let nothing = fromHex("00000000 00000000 00000000 00000000 00000000");
+    expectEq(ask(edits: drive, 0, 0, opening("\\a.txt", false, 1, 0x40)), "000000000100000001", "opened as number 1");
+    expectEq(ask(edits: drive, 1, 3, fromHex("02000000 0300000001000000") + nothing), "00000000020000000102", "two bytes");
+    expectEq(folder.takeSaid(), "open [\"a.txt\"] false, read 7 4294967299 2", "to read only, from a far place");
+    expectEq(ask(edits: drive, 1, 5, fromHex("05000000 16000000") + nothing), "000000001600000000100000000000000400000000000000"
+        + "010000000000", "its sizes: one block, four bytes");
+    expectEq(ask(edits: drive, 1, 2, []), "000000000000000000", "closed");
+    expectEq(ask(edits: drive, 1, 3, []), "080000c00000000000", "its number means nothing now");
+    folder.takeSaid();
+    expectEq(ask(edits: drive, 0, 0, opening("\\no", false, 1, 0)), "0f0000c00000000000", "not there");
+    expectEq(ask(edits: drive, 0, 0, opening("\\sub", false, 1, 0x40)), "ba0000c00000000000", "a folder is not a file");
+    expectEq(ask(edits: drive, 0, 0, opening("\\sub\\b", true, 5, 0)), "000000000200000002", "made");
+    expectEq(ask(edits: drive, 2, 4, fromHex("02000000 0000000000000000") + nothing + [8, 9]), "000000000200000000", "written");
+    # to be renamed "c", over whatever is there, and then to be deleted
+    expectEq(ask(edits: drive, 2, 6, fromHex("0a000000 0c000000") + nothing + fromHex("00000000 01 00 06000000 5c0063000000")),
+        "000000000c00000000", "renamed");
+    ask(edits: drive, 2, 6, fromHex("0d000000 01000000") + nothing + fromHex("00000000 01"));
+    ask(edits: drive, 2, 2, []);
+    expectEq(folder.takeSaid(), "create [\"sub\", \"b\"], write 8 0 [8, 9], remove [\"c\"], rename [\"sub\", \"b\"] [\"c\"], "
+        + "close 8, remove [\"c\"]", "deleted under its new name");
+}
+
+safe func test_drive_listing(): void {
+    let drive = DriveChannel(Some(PretendFolder()));
+    ask(edits: drive, 0, 0, opening("\\", false, 1, 1));
+    let pattern = utf16("\\*") + [0, 0];
+    let filler = fromHex("0000000000 0000000000 0000000000 0000000000 000000");
+    let first = ask(edits: drive, 1, 12, fromHex("0c000000 01 06000000") + filler + pattern);
+    expectEq(first, "00000000160000000000000000000000" + "0a00000061002e00740078007400", "the first name");
+    let second = ask(edits: drive, 1, 12, fromHex("01000000 00 00000000") + filler);
+    let year1970 = "00803ed5deb19d01";
+    let zeros = "00000000000000000000000000000000";
+    expectEq(second, "00000000460000000000000000000000" + year1970 + year1970 + year1970 + year1970 + zeros
+        + "1000000006000000730075006200", "the second, with its facts");
+    expectEq(ask(edits: drive, 1, 12, fromHex("01000000 00 00000000") + filler), "060000800000000000", "no more");
+    expect(fits("Letter.TXT", "*.txt") and fits("abcbd", "a*b?") and not fits("abc", "?bd"), "patterns");
+}
+
+## Keeps licences for as long as the test runs.
+class LicencesInMemory implements LicenceStore {
+    var names: list[string] = [];
+    pub var licences: list[list[int]] = [];
+
+    pub func computerNumber(): list[int] {
+        return repeated(5, 16);
+    }
+
+    pub func find(name: string): Option[list[int]] {
+        for (i in 0..this.names.len()) {
+            if (this.names[i] == name) {
+                return Some(this.licences[i]);
+            }
+        }
+        return None;
+    }
+
+    pub modifier func keep(name: string, licence: list[int]): void {
+        this.names.push(name);
+        this.licences.push(licence);
+    }
+}
+
+## Random numbers for a test: the same every time.
+func notRandom(count: int): list[int] {
+    return repeated(if (count == 32) { 7 } else { 9 }, count);
+}
+
+## What the client answers to a message about licences.
+safe func reply(talk: LicenceTalk, message: string): list[int] {
+    let one = talk;
+    one.receive(fromHex(message));
+    let out = one.takeOutput();
+    return if (out.len() > 0) { out[0] } else { [] };
+}
+
+safe func test_licence(): void {
+    let store = LicencesInMemory();
+    let first = LicenceTalk(notRandom, store, "alex");
+    expectEq(toHex(sha256(reply(first, LICENCE_REQUEST))),
+        "25c1bf87e8e5b5a690a677f7224dc546bd9154c9cd05675352b92ba8b060391a", "asks for a licence");
+    expectEq(toHex(reply(first, LICENCE_RIDDLE)), "8000000015033e0009000e002e6471c4de6093205150b38b9b4a090014002e65703fd8659025263cd2eaf22a15d9ea91"
+        + "e4725b534bb21873f449ddcd7c5198ae3aec", "answers the riddle");
+    expect(not first.isOver(), "no licence yet");
+    reply(first, LICENCE_ISSUED);
+    expect(first.isOver() and store.licences == [utf8("licence!")], "keeps the licence");
+    let second = LicenceTalk(notRandom, store, "alex");
+    expectEq(toHex(sha256(reply(second, LICENCE_REQUEST))),
+        "a46cc1f444f878997bea8e2254a568d5e7dac99411ae8700a45b4490da38932f", "shows it the next time");
+    var refused = false;
+    try {
+        reply(second, LICENCE_RIDDLE.replace("0c155fb1", "0c155fb2"));
+    } catch (ProtocolError as problem) {
+        refused = true;
+    }
+    expect(refused, "a changed riddle");
+}
+
+safe func test_no_licence_needed(): void {
+    let talk = LicenceTalk(notRandom, LicencesInMemory(), "");
+    reply(talk, "80000000 ff031000 07000000 02000000 04000000");
+    expect(talk.isOver(), "most servers are content at once");
 }

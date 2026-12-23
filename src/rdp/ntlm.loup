@@ -8,7 +8,7 @@
 #
 # MD4, MD5 and RC4 are long broken as general tools, and required here. CredSSP runs all of this inside TLS.
 
-from base.text import (codePoints, toUtf16);
+from base.text import (utf16);
 from base.wire import (ProtocolError, Reader, Writer, utf8);
 from legacy.md4 import (md4);
 from legacy.md5 import (hmacMd5, md5);
@@ -42,11 +42,6 @@ const HAS_CODE: int = 2;
 ## Where the last message's payload starts, after its fixed part.
 const PAYLOAD: int = 88;
 const CODE_AT: int = 72;
-
-## Text as Windows sends it: UTF-16, the low byte first.
-pub func utf16(text: string): list[int] {
-    return toUtf16(codePoints(utf8(text)));
-}
 
 ## The key that stands for a password: what a domain controller stores, tied to the user and the domain.
 pub func passwordKey(user: string, domain: string, password: string): list[int] {

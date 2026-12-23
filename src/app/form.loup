@@ -56,6 +56,7 @@ pub class Form {
     pub let address: TextField;
     pub let user: TextField;
     pub let password: TextField;
+    pub let folder: TextField;
     let status: NodeId;
     let connect: NodeId;
     let trust: NodeId;
@@ -67,11 +68,12 @@ pub class Form {
     ## A connection is being made: Enter must not start another.
     var busy: bool = false;
 
-    new(address: TextField, user: TextField, password: TextField, status: NodeId, connect: NodeId, trust: NodeId,
-            cancel: NodeId) {
+    new(address: TextField, user: TextField, password: TextField, folder: TextField, status: NodeId,
+            connect: NodeId, trust: NodeId, cancel: NodeId) {
         this.address = address;
         this.user = user;
         this.password = password;
+        this.folder = folder;
         this.status = status;
         this.connect = connect;
         this.trust = trust;
@@ -83,7 +85,7 @@ pub class Form {
     pub safe modifier func takeWish(edits ui: Ui): Wish {
         let connects = buttonInvokes(edits: ui.signals, ui.core.elements, this.connect)
             + this.address.commits.get(edits: ui.signals) + this.user.commits.get(edits: ui.signals)
-            + this.password.commits.get(edits: ui.signals);
+            + this.password.commits.get(edits: ui.signals) + this.folder.commits.get(edits: ui.signals);
         let trusts = buttonInvokes(edits: ui.signals, ui.core.elements, this.trust);
         let cancels = buttonInvokes(edits: ui.signals, ui.core.elements, this.cancel);
         var wish = Wish.Nothing;
@@ -144,7 +146,8 @@ safe func labelledField(edits ui: Ui, reads theme: Theme, parent: NodeId, captio
     return Ok(field);
 }
 
-safe func captionedButton(edits ui: Ui, reads theme: Theme, parent: NodeId, kind: ButtonKind, caption: string): Result[NodeId, UiError] {
+safe func captionedButton(edits ui: Ui, reads theme: Theme, parent: NodeId, kind: ButtonKind,
+        caption: string): Result[NodeId, UiError] {
     return buttonNew(edits: ui, theme, VARIANT, parent, kind, ButtonContent.Text(sourceOf(caption)), None, None);
 }
 
@@ -175,6 +178,8 @@ pub safe func buildForm(edits ui: Ui, ports: Ports, platform: Platform, address:
         false)?;
     let user = labelledField(edits: ui, theme, column, "User name", "not needed by most VNC servers", "", false)?;
     let password = labelledField(edits: ui, theme, column, "Password", "", "", true)?;
+    let folder = labelledField(edits: ui, theme, column, "Folder to share with Windows",
+        "none, or one it may read and write", "", false)?;
 
     let row = elementNew(edits: ui.core.elements, ElementKind.Linear, 0)?;
     setOrientation(edits: ui.core.elements, row, Axis.Horizontal)?;
@@ -194,5 +199,5 @@ pub safe func buildForm(edits ui: Ui, ports: Ports, platform: Platform, address:
     let help = "While connected: Ctrl+Alt+Home disconnects, Ctrl+Alt+End sends Ctrl+Alt+Delete.";
     let note = textNew(edits: ui, theme, VARIANT, column, sourceOf(help), TY_CAPTION)?;
     textSetLayout(edits: ui.core.elements, note, true, TextTrimming.NoTrimming, 3)?;
-    return Ok(Form(computer, user, password, status, connect, trust, cancel));
+    return Ok(Form(computer, user, password, folder, status, connect, trust, cancel));
 }

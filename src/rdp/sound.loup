@@ -1,0 +1,173 @@
+@mode(host.dual)
+
+# rdp.sound: what the remote computer plays (MS-RDPEA).
+#
+# The server lists the formats it can send, and the client answers with those it takes. RDOUP takes one, plain samples
+# of 16 bits: they need the most room on the network, but no decoder. Then the sound comes in blocks, and the client
+# confirms each.
+
+from base.sound import (Sound);
+from base.wire import (Reader, Writer);
+from rdp.channel import (Channel, Pieces);
+
+const CLOSE: int = 1;
+const WAVE: int = 2;
+const WAVE_CONFIRM: int = 5;
+const TRAINING: int = 6;
+const FORMATS: int = 7;
+const QUALITY_MODE: int = 12;
+const WAVE_2: int = 13;
+
+## The newest version of the protocol, in which a block is one message and not two.
+const VERSION: int = 8;
+const FIRST_WITH_QUALITY: int = 6;
+const HIGH_QUALITY: int = 2;
+## This client plays sound.
+const ALIVE: int = 1;
+const PLAIN_SAMPLES: int = 1;
+const LARGEST_MESSAGE: int = 1000000;
+## Sound that nobody took is worth nothing after some seconds: at most this many blocks are kept.
+const MOST_WAITING: int = 64;
+
+## A way to write sound as bytes.
+struct Format {
+    rate: int;
+    channels: int;
+    ## As it was in the server's list, to be sent back.
+    bytes: list[int];
+}
+
+pub class SoundChannel implements Channel {
+    let pieces: Pieces;
+    var format: Option[Format] = None;
+    ## The old form of a block comes in two messages. The first has its time, its number and its first four bytes.
+    var begun: Option[list[int]] = None;
+    var heard: list[Sound] = [];
+
+    new() {
+        this.pieces = Pieces(LARGEST_MESSAGE);
+    }
+
+    pub modifier func takeOutput(): list[list[int]] {
+        var out: list[list[int]] = [];
+        safe {
+            out = this.pieces.takeOutput();
+        }
+        return out;
+    }
+
+    ## The sound that arrived since the last call.
+    pub modifier func takeSound(): list[Sound] {
+        let out = this.heard;
+        this.heard = [];
+        return out;
+    }
+
+    pub modifier func receive(piece: list[int]): void {
+        safe {
+            match this.pieces.add(piece) {
+                Some(message) => {
+                    this.readMessage(message);
+                },
+                None => {},
+            }
+        }
+    }
+
+    safe modifier func readMessage(message: list[int]): void {
+        match this.begun {
+            Some(head) => {
+                # the second half of a block: four bytes that mean nothing, in the place of those that came before
+                this.begun = None;
+                this.play(head, head.slice(8, 12) + message.slice(4, message.len()));
+                return;
+            },
+            None => {},
+        }
+        let reader = Reader(message);
+        let kind = reader.u8();
+        reader.skip(3);
+        if (kind == FORMATS) {
+            this.chooseFormat(reader.rest());
+        } else if (kind == TRAINING) {
+            # a trial of the network: its time and its size go back
+            this.send(TRAINING, reader.take(4));
+        } else if (kind == WAVE) {
+            this.begun = Some(reader.take(12));
+        } else if (kind == WAVE_2) {
+            let head = reader.take(12);
+            this.play(head, reader.rest());
+        } else if (kind == CLOSE) {
+            this.heard = [];
+        }
+        # the volume and the pitch are left to the local computer
+    }
+
+    ## Answers the server's list of formats with the best one that this client understands.
+    safe modifier func chooseFormat(content: list[int]): void {
+        let reader = Reader(content);
+        # flags, volume, pitch and a port for sound beside the connection
+        reader.skip(14);
+        let count = reader.u16le();
+        reader.skip(1);
+        let version = reader.u16le();
+        reader.skip(1);
+        this.format = None;
+        var best = 0;
+        for (i in 0..count) {
+            let head = reader.take(18);
+            let fields = Reader(head);
+            let kind = fields.u16le();
+            let channels = fields.u16le();
+            let rate = fields.u32le();
+            # bytes a second, and bytes in a moment of all channels
+            fields.skip(6);
+            let bits = fields.u16le();
+            let more = reader.take(fields.u16le());
+            let plain = kind == PLAIN_SAMPLES and bits == 16 and rate > 0;
+            if (plain and (channels == 1 or channels == 2) and rate * channels > best) {
+                best = rate * channels;
+                this.format = Some(Format(rate = rate, channels = channels, bytes = head + more));
+            }
+        }
+        let (known, bytes) = match this.format {
+            Some(format) => (1, format.bytes),
+            None => (0, []),
+        };
+        let out = Writer();
+        out.u32le(ALIVE);
+        # the volume, the pitch and the port
+        out.zeros(10);
+        out.u16le(known);
+        out.u8(0);
+        out.u16le(VERSION);
+        out.u8(0);
+        out.put(bytes);
+        this.send(FORMATS, out.bytes());
+        if (version >= FIRST_WITH_QUALITY) {
+            this.send(QUALITY_MODE, [HIGH_QUALITY, 0, 0, 0]);
+        }
+    }
+
+    ## Takes a block. `head` starts with its time, its format and its number.
+    safe modifier func play(head: list[int], data: list[int]): void {
+        match this.format {
+            Some(format) => {
+                var samples: list[int] = [];
+                for (i in 0..data.len() // 2) {
+                    let sample = data[2 * i] | (data[2 * i + 1] << 8);
+                    samples.push(if (sample >= 32768) { sample - 65536 } else { sample });
+                }
+                if (this.heard.len() < MOST_WAITING) {
+                    this.heard.push(Sound(rate = format.rate, channels = format.channels, samples = samples));
+                }
+            },
+            None => {},
+        }
+        this.send(WAVE_CONFIRM, [head[0], head[1], head[4], 0]);
+    }
+
+    safe modifier func send(kind: int, content: list[int]): void {
+        this.pieces.send([kind, 0, content.len() & 255, content.len() >> 8] + content);
+    }
+}

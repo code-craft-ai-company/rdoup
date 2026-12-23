@@ -5,3 +5,6 @@
 /rdoup.exe
 /probe
 known-hosts.txt
+/platforms/*/rdoup
+/platforms/*/rdoup.exe
+/licences/

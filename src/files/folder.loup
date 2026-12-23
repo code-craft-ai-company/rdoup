@@ -1,0 +1,275 @@
+@mode(host.native)
+
+# files.folder: a real folder, as `base.folder` describes one.
+#
+# The remote computer names the files, so nothing here takes a name on trust. A name may not hold a separator, and
+# where a path leads is checked after every symbolic link in it is followed: it must still be in the folder.
+
+from io.fs import (FileInfo, FileKind, canonical, createDir, exists, info, isDir, listDir, remove, removeDir, rename);
+from base.folder import (Entry, Refusal, SharedFolder);
+from files.calls import (FileCalls);
+from loup.ui.backend.native.mem import (ld8, st8);
+
+## The most bytes moved in one call.
+const PORTION: int = 65536;
+
+pub class LocalFolder implements SharedFolder {
+    let calls: FileCalls;
+    ## The folder's own path, with no links in it.
+    let root: string;
+
+    ## Throws an `IoError` when there is no such folder.
+    new(calls: FileCalls, path: string) {
+        this.calls = calls;
+        this.root = canonical(path);
+    }
+
+    ## Where a path leads; none when it is not a proper path or leads out of the folder. What it names need not exist.
+    func place(path: list[string]): Option[string] {
+        if (path.len() == 0) {
+            return Some(this.root);
+        }
+        var parent = this.root;
+        for (i in 0..path.len()) {
+            if (not isPlainName(path[i])) {
+                return None;
+            }
+            if (i < path.len() - 1) {
+                parent = parent + "/" + path[i];
+            }
+        }
+        let whole = parent + "/" + path[path.len() - 1];
+        try {
+            let real = canonical(if (exists(whole)) { whole } else { parent });
+            return if (this.holds(real)) { Some(whole) } else { None };
+        } catch (IoError as problem) {
+            return None;
+        }
+    }
+
+    func holds(real: string): bool {
+        # a path in the root of a disk ends with a separator already
+        let inside = if (this.root.ends_with("/") or this.root.ends_with("\\")) { this.root } else { this.root + "/" };
+        return real == this.root or real.replace("\\", "/").starts_with(inside.replace("\\", "/"));
+    }
+
+    pub func look(path: list[string]): Option[Entry] {
+        let name = if (path.len() > 0) { path[path.len() - 1] } else { "" };
+        match this.place(path) {
+            Some(place) => {
+                if (not exists(place)) {
+                    return None;
+                }
+                try {
+                    return Some(entryOf(name, info(canonical(place))));
+                } catch (IoError as problem) {
+                    return None;
+                }
+            },
+            None => {
+                return None;
+            },
+        }
+    }
+
+    pub func list(path: list[string]): Result[list[Entry], Refusal] {
+        match this.place(path) {
+            Some(place) => {
+                var out: list[Entry] = [];
+                try {
+                    for (name in listDir(place)) {
+                        # a link that leads nowhere, or out of the folder, is not shown
+                        match this.look(path + [name]) {
+                            Some(entry) => {
+                                out.push(entry);
+                            },
+                            None => {},
+                        }
+                    }
+                } catch (IoError as problem) {
+                    return Err(Refusal.Forbidden);
+                }
+                return Ok(out);
+            },
+            None => {
+                return Err(Refusal.Forbidden);
+            },
+        }
+    }
+
+    pub func open(path: list[string], writing: bool): Result[int, Refusal] {
+        match this.place(path) {
+            Some(place) => {
+                let openFile = this.calls.open;
+                return opened(openFile(place, writing));
+            },
+            None => {
+                return Err(Refusal.Forbidden);
+            },
+        }
+    }
+
+    pub func create(path: list[string]): Result[int, Refusal] {
+        match this.place(path) {
+            Some(place) => {
+                let createFile = this.calls.create;
+                return opened(createFile(place));
+            },
+            None => {
+                return Err(Refusal.Forbidden);
+            },
+        }
+    }
+
+    pub func read(file: int, offset: int, count: int): Result[list[int], Refusal] {
+        let borrowMemory = this.calls.allocate;
+        let returnMemory = this.calls.release;
+        let readFile = this.calls.read;
+        var out: list[int] = [];
+        var failed = false;
+        let memory = borrowMemory(PORTION);
+        if (memory == 0) {
+            return Err(Refusal.Forbidden);
+        }
+        while (out.len() < count) {
+            let missing = count - out.len();
+            let got = readFile(file, memory, if (missing < PORTION) { missing } else { PORTION }, offset + out.len());
+            if (got <= 0) {
+                failed = got < 0;
+                break;
+            }
+            for (i in 0..got) {
+                out.push(ld8(memory + i));
+            }
+        }
+        returnMemory(memory);
+        return if (failed) { Err(Refusal.Forbidden) } else { Ok(out) };
+    }
+
+    pub func write(file: int, offset: int, data: list[int]): Result[void, Refusal] {
+        let borrowMemory = this.calls.allocate;
+        let returnMemory = this.calls.release;
+        let writeFile = this.calls.write;
+        let memory = borrowMemory(PORTION);
+        if (memory == 0) {
+            return Err(Refusal.Forbidden);
+        }
+        var at = 0;
+        while (at < data.len()) {
+            let missing = data.len() - at;
+            let count = if (missing < PORTION) { missing } else { PORTION };
+            for (i in 0..count) {
+                st8(memory + i, data[at + i]);
+            }
+            let put = writeFile(file, memory, count, offset + at);
+            if (put <= 0) {
+                break;
+            }
+            at = at + put;
+        }
+        returnMemory(memory);
+        return if (at == data.len()) { Ok(()) } else { Err(Refusal.Forbidden) };
+    }
+
+    pub func resize(file: int, size: int): Result[void, Refusal] {
+        let resizeFile = this.calls.resize;
+        return if (resizeFile(file, size)) { Ok(()) } else { Err(Refusal.Forbidden) };
+    }
+
+    pub func close(file: int): void {
+        let closeFile = this.calls.close;
+        closeFile(file);
+    }
+
+    pub func createFolder(path: list[string]): Result[void, Refusal] {
+        match this.place(path) {
+            Some(place) => {
+                if (exists(place)) {
+                    return Err(Refusal.Exists);
+                }
+                try {
+                    createDir(place);
+                } catch (IoError as problem) {
+                    return Err(Refusal.Forbidden);
+                }
+                return Ok(());
+            },
+            None => {
+                return Err(Refusal.Forbidden);
+            },
+        }
+    }
+
+    pub func remove(path: list[string]): Result[void, Refusal] {
+        # never the shared folder itself
+        if (path.len() == 0) {
+            return Err(Refusal.Forbidden);
+        }
+        match this.place(path) {
+            Some(place) => {
+                try {
+                    if (not isDir(place)) {
+                        remove(place);
+                    } else if (listDir(place).len() > 0) {
+                        # `removeDir` would take everything in it along
+                        return Err(Refusal.NotEmpty);
+                    } else {
+                        removeDir(place);
+                    }
+                } catch (IoError as problem) {
+                    return Err(Refusal.Forbidden);
+                }
+                return Ok(());
+            },
+            None => {
+                return Err(Refusal.Forbidden);
+            },
+        }
+    }
+
+    pub func rename(path: list[string], target: list[string]): Result[void, Refusal] {
+        if (path.len() == 0 or target.len() == 0) {
+            return Err(Refusal.Forbidden);
+        }
+        match this.place(path) {
+            Some(place) => {
+                match this.place(target) {
+                    Some(goal) => {
+                        try {
+                            if (exists(goal)) {
+                                return Err(Refusal.Exists);
+                            }
+                            rename(place, goal);
+                        } catch (IoError as problem) {
+                            return Err(Refusal.Forbidden);
+                        }
+                        return Ok(());
+                    },
+                    None => {},
+                }
+            },
+            None => {},
+        }
+        return Err(Refusal.Forbidden);
+    }
+}
+
+func opened(file: int): Result[int, Refusal] {
+    return if (file >= 0) { Ok(file) } else { Err(Refusal.Forbidden) };
+}
+
+func entryOf(name: string, facts: FileInfo): Entry {
+    let directory = match facts.kind {
+        FileKind.Directory => true,
+        _ => false,
+    };
+    return Entry(name = name, directory = directory, size = facts.size, changed = facts.modifiedNs);
+}
+
+## Whether a name is one step down. A colon would name a disk, or a hidden part of a file, on Windows.
+func isPlainName(name: string): bool {
+    if (name.len() == 0 or name == "." or name == "..") {
+        return false;
+    }
+    return not (name.contains("/") or name.contains("\\") or name.contains(":") or name.contains("\0"));
+}

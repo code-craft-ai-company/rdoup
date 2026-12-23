@@ -1,0 +1,25 @@
+@mode(host.native)
+
+# RDOUP on Linux, with sound.
+#
+#     rdoup [ADDRESS]
+#
+# It is a program of its own because it is linked with PipeWire's library, and does not start on a computer without it.
+# To build it takes version 1.4 or later; with an older one it runs, but in silence.
+
+from loup.ui.error import (UiError);
+from loup.ui.backend.common.audioplug import (AudioPlug);
+from loup.ui.backend.pipewire.sink import (pwAcquire, pwAudioPlug);
+from app.wayland import (runOnWayland);
+
+func soundDevice(): Result[AudioPlug, UiError] {
+    return pwAudioPlug(pwAcquire()?);
+}
+
+safe func main(): int {
+    return runOnWayland(match soundDevice() {
+        Ok(plug) => Some(plug),
+        # RDOUP goes on in silence
+        Err(problem) => None,
+    });
+}

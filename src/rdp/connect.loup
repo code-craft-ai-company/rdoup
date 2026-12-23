@@ -6,9 +6,9 @@
 # connection between channels, of which RDOUP uses one; and GCC (T.124) wraps the first exchange of settings. The
 # functions here make the client's messages and read the server's.
 
+from base.text import (utf16);
 from base.wire import (ProtocolError, Reader, Writer, utf8);
 from rdp.der import (OCTETS, element, find, integer, wrapped);
-from rdp.ntlm import (utf16);
 
 ## Ways to protect the connection, as bits: TLS alone, and TLS with CredSSP.
 pub const PROTOCOL_TLS: int = 1;
@@ -142,17 +142,28 @@ safe func skipPerLength(source: Reader): void {
     }
 }
 
-## Asks for one channel besides the screen's: the clipboard's, by its fixed name. The last number holds its options: set it
-## up, encrypt it, and give each piece the flag of the clipboard's own protocol.
-func networkData(): list[int] {
-    return block(NETWORK_DATA, [1, 0, 0, 0] + utf8("cliprdr") + [0, 0x00, 0x00, 0x20, 0xc0]);
+## Asks for the channels besides the screen's, by their fixed names of at most seven letters. The last number for each
+## holds its options: set it up, encrypt it, and give each piece the flag that `rdp.channel` sends.
+func networkData(names: list[string]): list[int] {
+    let out = Writer();
+    safe {
+        out.u32le(names.len());
+        for (name in names) {
+            let letters = utf8(name);
+            out.put(letters);
+            out.zeros(8 - letters.len());
+            out.u32le(0xc0200000);
+        }
+    }
+    return block(NETWORK_DATA, out.bytes());
 }
 
-## The settings, wrapped in GCC's conference request and MCS's first message.
-pub func settingsRequest(width: int, height: int, protocol: int): list[int] {
+## The settings, wrapped in GCC's conference request and MCS's first message. `channels` are the names of the channels
+## besides the screen's.
+pub func settingsRequest(width: int, height: int, protocol: int, channels: list[string]): list[int] {
     # no encryption of Remote Desktop's own: TLS does it
     let settings = coreData(width, height, protocol) + block(SECURITY_DATA, [0, 0, 0, 0, 0, 0, 0, 0])
-        + networkData();
+        + networkData(channels);
     let request = [0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xc0, 0x00] + utf8("Duca") + perLength(settings.len()) + settings;
     # an object identifier: GCC, version 1
     let conference = [0x00, 0x05, 0x00, 0x14, 0x7c, 0x00, 0x01] + perLength(request.len()) + request;
@@ -161,8 +172,8 @@ pub func settingsRequest(width: int, height: int, protocol: int): list[int] {
     return wrapped([0x7f, 0x65], content);
 }
 
-## The numbers of the channels, from the server's settings: the one for the screen and the input, then the clipboard's if
-## the server has one.
+## The numbers of the channels, from the server's settings: the one for the screen and the input, then those the client
+## asked for, in the same order. One that the server does not have is 0.
 pub func readSettings(content: list[int]): list[int] {
     if (content.len() < 4 or content[0] != 0x7f or content[1] != 0x66) {
         throw ProtocolError("the server's settings are not in the right form");
@@ -191,10 +202,7 @@ pub func readSettings(content: list[int]): list[int] {
             if (kind == SERVER_NETWORK) {
                 channels.push(part.u16le());
                 for (i in 0..part.u16le()) {
-                    let channel = part.u16le();
-                    if (channel != 0) {
-                        channels.push(channel);
-                    }
+                    channels.push(part.u16le());
                 }
             }
         }

@@ -13,6 +13,7 @@ from loup.ui.backend.macos.backend import (MacConfig, MacLoop, macAcquire, macBa
     macRun, macRunResult);
 from loup.ui.text.atlas_bundled import (bundledFacePort);
 from app.app import (FRAMES_PER_TURN, Host, openApp);
+from files.posix import (posixFiles);
 from link.macos import (macosCalls);
 from link.posix import (posixRandom);
 
@@ -24,12 +25,17 @@ const NO_END: int = -1;
 safe func run(address: string): Result[void, UiError] {
     let system = macAcquire()?;
     macOpen(system, MacConfig(width = WIDTH, height = HEIGHT, title = "RDOUP"))?;
+    let home = runtime.env("HOME").unwrap_or(".");
     let host = Host(
         sockets = macosCalls(runtime.net()),
         random = posixRandom,
         store = macBackend().surface.storeSpan,
+        pictures = false,
+        audio = macBackend().audio,
         platform = Platform.MacOS,
-        folder = runtime.env("HOME").unwrap_or(".") + "/Library/Application Support/RDOUP"
+        files = posixFiles(runtime.fs()),
+        home = home,
+        folder = home + "/Library/Application Support/RDOUP"
     );
     unique var state = MacLoop();
     let app = openApp(edits: state.ui, macPorts(Some(bundledFacePort())), host, address)?;

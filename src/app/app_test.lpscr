@@ -12,7 +12,9 @@ from app.trust import (KnownComputers, Standing);
 from app.viewport import (fit, toRemote, toWindow, windowRow);
 from base.cursor import (Cursor, CursorPicture, INVERT);
 from base.framebuffer import (Area, Framebuffer, rgb, BLACK);
+from base.picture import (Picture);
 from base.session import (Key, Phase, RemoteSession);
+from base.sound import (Sound);
 from base.text import (codePoints);
 from base.wire import (utf8);
 
@@ -136,6 +138,18 @@ class KeyLog implements RemoteSession {
     pub modifier func takeText(): Option[list[int]] {
         return None;
     }
+
+    pub func offerPicture(picture: Picture): void {}
+
+    pub func takePicture(): Option[Picture] {
+        return None;
+    }
+
+    pub modifier func takeSound(): list[Sound] {
+        return [];
+    }
+
+    pub modifier func finish(): void {}
 }
 
 safe func test_pointer_is_drawn_over_the_screen(): void {

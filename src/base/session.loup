@@ -8,6 +8,8 @@
 
 from base.cursor import (Cursor);
 from base.framebuffer import (Framebuffer);
+from base.picture import (Picture);
+from base.sound import (Sound);
 
 ## How far a session has come.
 pub enum Phase {
@@ -62,4 +64,12 @@ pub interface RemoteSession {
     func offerText(text: list[int]): void;
     ## Text copied on the remote computer since the last call, in the same form.
     func takeText(): Option[list[int]];
+    ## A picture was copied on this computer. A protocol that cannot carry one does nothing.
+    func offerPicture(picture: Picture): void;
+    ## A picture copied on the remote computer since the last call.
+    func takePicture(): Option[Picture];
+    ## What the remote computer played since the last call.
+    func takeSound(): list[Sound];
+    ## The connection is over: lets go of what the session holds open.
+    func finish(): void;
 }

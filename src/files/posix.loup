@@ -1,0 +1,62 @@
+@mode(host.native)
+
+# files.posix: the file calls of Linux and macOS.
+
+from files.calls import (FileCalls, NO_FILE);
+from loup.ui.backend.native.mem import (nativeSize);
+
+# C's `open` takes a mode as a variadic third argument, but only when it makes a file. Here `creat` does that, so this
+# declaration needs two.
+@symbol("open") extern native "c" func c_open(path: string, flags: int32): int32;
+@symbol("creat") extern native "c" func c_creat(path: string, mode: uint32): int32;
+@symbol("pread") extern native "c" func c_pread(fd: int32, memory: int, size: int, offset: int): int;
+@symbol("pwrite") extern native "c" func c_pwrite(fd: int32, memory: int, size: int, offset: int): int;
+@symbol("ftruncate") extern native "c" func c_ftruncate(fd: int32, size: int): int32;
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+@symbol("malloc") extern native "c" func c_malloc(size: int): int;
+@symbol("free") extern native "c" func c_free(memory: int): void;
+
+const READ_ONLY: int = 0;
+const READ_AND_WRITE: int = 2;
+## Octal 666: everybody may read and write, less what the user's mask takes away.
+const ORDINARY_FILE: int = 438;
+
+func openPosix(path: string, writing: bool): int {
+    return c_open(path, (if (writing) { READ_AND_WRITE } else { READ_ONLY }) as int32) as int;
+}
+
+## `creat` opens the new file for writing only, and the remote computer may want to read back what it wrote.
+func createPosix(path: string): int {
+    let made = c_creat(path, ORDINARY_FILE as uint32) as int;
+    if (made < 0) {
+        return NO_FILE;
+    }
+    c_close(made as int32);
+    return openPosix(path, true);
+}
+
+## The file calls, for the holder of the "fs" permission: `posixFiles(runtime.fs())`.
+pub func posixFiles(permission: FsCapability): FileCalls {
+    return FileCalls(
+        open = openPosix,
+        create = createPosix,
+        read = func(file: int, memory: int, count: int, offset: int): int {
+            return c_pread(file as int32, memory, count, offset);
+        },
+        write = func(file: int, memory: int, count: int, offset: int): int {
+            return c_pwrite(file as int32, memory, count, offset);
+        },
+        resize = func(file: int, size: int): bool {
+            return (c_ftruncate(file as int32, size) as int) == 0;
+        },
+        close = func(file: int): void {
+            c_close(file as int32);
+        },
+        allocate = func(size: int): int {
+            return c_malloc(nativeSize(size));
+        },
+        release = func(memory: int): void {
+            c_free(memory);
+        }
+    );
+}

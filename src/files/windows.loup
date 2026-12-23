@@ -1,0 +1,78 @@
+@mode(host.native)
+
+# files.windows: the file calls of Windows, from its C library, which numbers open files as Unix does.
+
+from base.text import (codePoints, toUtf16);
+from base.wire import (utf8);
+from files.calls import (FileCalls, NO_FILE);
+from loup.ui.backend.native.mem import (nativeSize, st8);
+
+extern native "c" func _wopen(path: int, flags: int32, mode: int32): int32;
+extern native "c" func _lseeki64(file: int32, offset: int, origin: int32): int;
+extern native "c" func _read(file: int32, memory: int, count: uint32): int32;
+extern native "c" func _write(file: int32, memory: int, count: uint32): int32;
+extern native "c" func _chsize_s(file: int32, size: int): int32;
+extern native "c" func _close(file: int32): int32;
+@symbol("malloc") extern native "c" func c_malloc(size: int): int;
+@symbol("free") extern native "c" func c_free(memory: int): void;
+
+const READ_ONLY: int = 0;
+const READ_AND_WRITE: int = 2;
+const MAKE: int = 0x100;
+const EMPTY: int = 0x200;
+## Leave line ends alone, and do not pass the file on to other programs.
+const BINARY: int = 0x8000;
+const PRIVATE: int = 0x80;
+## The new file may be read and written.
+const ORDINARY_FILE: int = 384;
+const FROM_START: int = 0;
+
+## Opens a file by its name in UTF-16.
+func openWith(path: string, flags: int): int {
+    let name = toUtf16(codePoints(utf8(path))) + [0, 0];
+    let memory = c_malloc(nativeSize(name.len()));
+    if (memory == 0) {
+        return NO_FILE;
+    }
+    for (i in 0..name.len()) {
+        st8(memory + i, name[i]);
+    }
+    let file = _wopen(memory, (flags | BINARY | PRIVATE) as int32, ORDINARY_FILE as int32) as int;
+    c_free(memory);
+    return file;
+}
+
+## Goes to a place in a file; false when that fails.
+func goTo(file: int, offset: int): bool {
+    return _lseeki64(file as int32, offset, FROM_START as int32) == offset;
+}
+
+## The file calls, for the holder of the "fs" permission: `windowsFiles(runtime.fs())`.
+pub func windowsFiles(permission: FsCapability): FileCalls {
+    return FileCalls(
+        open = func(path: string, writing: bool): int {
+            return openWith(path, if (writing) { READ_AND_WRITE } else { READ_ONLY });
+        },
+        create = func(path: string): int {
+            return openWith(path, READ_AND_WRITE | MAKE | EMPTY);
+        },
+        read = func(file: int, memory: int, count: int, offset: int): int {
+            return if (goTo(file, offset)) { _read(file as int32, memory, count as uint32) as int } else { -1 };
+        },
+        write = func(file: int, memory: int, count: int, offset: int): int {
+            return if (goTo(file, offset)) { _write(file as int32, memory, count as uint32) as int } else { -1 };
+        },
+        resize = func(file: int, size: int): bool {
+            return (_chsize_s(file as int32, size) as int) == 0;
+        },
+        close = func(file: int): void {
+            _close(file as int32);
+        },
+        allocate = func(size: int): int {
+            return c_malloc(nativeSize(size));
+        },
+        release = func(memory: int): void {
+            c_free(memory);
+        }
+    );
+}

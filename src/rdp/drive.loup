@@ -1,0 +1,766 @@
+@mode(host.dual)
+
+# rdp.drive: a folder of this computer, shown as a drive on the remote one (MS-RDPEFS).
+#
+# After a round of introductions the client announces its drive. From then on the server sends requests much like those
+# that Windows passes to a disk's driver: open this, read there, list that. Each has a number, and the answer carries
+# the same one. Without a folder to share the channel is still there, with no drive: Windows sends no sound to a client
+# that does not have it.
+
+from base.folder import (Entry, Refusal, SharedFolder);
+from base.text import (codePoints, fromUtf16, toUtf8, utf16);
+from base.wire import (Reader, Writer, utf8);
+from rdp.channel import (Channel, Pieces);
+
+## Every message starts with this, "rD", and one of the kinds below.
+const CORE: int = 0x4472;
+const SERVER_HELLO: int = 0x496e;
+const CLIENT_NUMBER: int = 0x4343;
+const CLIENT_NAME: int = 0x434e;
+const SERVER_ABILITIES: int = 0x5350;
+const CLIENT_ABILITIES: int = 0x4350;
+const SIGNED_IN: int = 0x554c;
+const DEVICES: int = 0x4441;
+const REQUEST: int = 0x4952;
+const ANSWER: int = 0x4943;
+
+const VERSION: int = 1;
+const REVISION: int = 12;
+const GENERAL_ABILITIES: int = 1;
+const DRIVE_ABILITIES: int = 4;
+## The server says when the user has signed in, and wants to hear of drives only then.
+const TELLS_SIGN_IN: int = 4;
+const DRIVE: int = 8;
+const DRIVE_NUMBER: int = 1;
+## At most seven letters. Windows shows "RDOUP on" and the client's name.
+const DRIVE_NAME: string = "RDOUP";
+
+## What the server asks for.
+const CREATE: int = 0;
+const CLOSE: int = 2;
+const READ: int = 3;
+const WRITE: int = 4;
+const QUERY_FILE: int = 5;
+const SET_FILE: int = 6;
+const QUERY_DISK: int = 10;
+const FOLDER: int = 12;
+const CONTROL: int = 14;
+const LOCK: int = 17;
+## Of the two requests about a folder, the one that lists it. The other wants to hear of changes.
+const LIST: int = 1;
+
+## How to open: what to do when the file is there and when it is not.
+const REPLACE: int = 0;
+const OPEN: int = 1;
+const MAKE: int = 2;
+const OPEN_OR_MAKE: int = 3;
+const EMPTY: int = 4;
+const EMPTY_OR_MAKE: int = 5;
+const WANTS_FOLDER: int = 0x0001;
+const WANTS_FILE: int = 0x0040;
+const DELETE_ON_CLOSE: int = 0x1000;
+## The rights to write, to append, and the same in general terms.
+const WRITING_RIGHTS: int = 0x50000006;
+
+## What an opening did.
+const DID_OPEN: int = 1;
+const DID_MAKE: int = 2;
+const DID_EMPTY: int = 3;
+
+## Windows' words for how it went.
+const DONE: int = 0;
+const NO_MORE_FILES: int = 0x80000006;
+const UNKNOWN_FILE: int = 0xc0000008;
+const NO_SUCH_FILE: int = 0xc000000f;
+const DENIED: int = 0xc0000022;
+const NAME_TAKEN: int = 0xc0000035;
+const NOT_SUPPORTED: int = 0xc00000bb;
+const IS_A_FOLDER: int = 0xc00000ba;
+const NOT_EMPTY: int = 0xc0000101;
+const NOT_A_FOLDER: int = 0xc0000103;
+
+const FOLDER_ATTRIBUTE: int = 0x10;
+const FILE_ATTRIBUTE: int = 0x80;
+const BLOCK: int = 4096;
+## The disk's size and its free room, in blocks: a terabyte. Loup cannot ask the system for the true numbers, and
+## Windows does not start to copy a file when it believes that there is no room.
+const DISK_BLOCKS: int = 268435456;
+## Windows counts tenths of a microsecond from the year 1601; this is 1970.
+const YEAR_1970: int = 116444736000000000;
+## The most that is read or written at once.
+const LARGEST_PORTION: int = 8388608;
+const LARGEST_MESSAGE: int = LARGEST_PORTION + 65536;
+const NO_FILE: int = -1;
+
+## A file or a folder that the server has opened.
+class Opened {
+    pub let id: int;
+    pub var path: list[string];
+    pub let directory: bool;
+    ## The folder's number for the file; `NO_FILE` for a folder.
+    pub let file: int;
+    pub var deleteOnClose: bool = false;
+    ## What a listing has still to give.
+    pub var entries: list[Entry] = [];
+    pub var given: int = 0;
+
+    new(id: int, path: list[string], directory: bool, file: int) {
+        this.id = id;
+        this.path = path;
+        this.directory = directory;
+        this.file = file;
+    }
+}
+
+## What goes back to the server.
+struct Outcome {
+    status: int;
+    content: list[int] = [];
+}
+
+pub class DriveChannel implements Channel {
+    let pieces: Pieces;
+    let folder: Option[SharedFolder];
+    var open: list[Opened] = [];
+    var lastId: int = 0;
+    var tellsSignIn: bool = false;
+    var announced: bool = false;
+
+    new(folder: Option[SharedFolder]) {
+        this.pieces = Pieces(LARGEST_MESSAGE);
+        this.folder = folder;
+    }
+
+    pub modifier func takeOutput(): list[list[int]] {
+        var out: list[list[int]] = [];
+        safe {
+            out = this.pieces.takeOutput();
+        }
+        return out;
+    }
+
+    ## Closes the files that the server left open.
+    pub modifier func close(): void {
+        match this.folder {
+            Some(folder) => {
+                for (one in this.open) {
+                    if (one.file != NO_FILE) {
+                        folder.close(one.file);
+                    }
+                }
+            },
+            None => {},
+        }
+        this.open = [];
+    }
+
+    pub modifier func receive(piece: list[int]): void {
+        safe {
+            match this.pieces.add(piece) {
+                Some(message) => {
+                    this.readMessage(message);
+                },
+                None => {},
+            }
+        }
+    }
+
+    safe modifier func send(kind: int, content: list[int]): void {
+        this.pieces.send([CORE & 255, CORE >> 8, kind & 255, kind >> 8] + content);
+    }
+
+    # --- introductions ------------------------------------------------------------------------------------------------
+
+    safe modifier func readMessage(message: list[int]): void {
+        let reader = Reader(message);
+        if (reader.u16le() != CORE) {
+            # printers have messages of their own
+            return;
+        }
+        let kind = reader.u16le();
+        if (kind == SERVER_HELLO) {
+            this.introduce(reader);
+        } else if (kind == SERVER_ABILITIES) {
+            this.readAbilities(reader);
+            this.sendAbilities();
+        } else if (kind == CLIENT_NUMBER) {
+            if (not this.tellsSignIn) {
+                this.announce();
+            }
+        } else if (kind == SIGNED_IN) {
+            this.announce();
+        } else if (kind == REQUEST) {
+            this.readRequest(reader);
+        }
+    }
+
+    safe modifier func introduce(source: Reader): void {
+        let reader = source;
+        # its version; then the number it gives this client
+        reader.skip(4);
+        let number = reader.take(4);
+        this.announced = false;
+        this.send(CLIENT_NUMBER, [VERSION, 0, REVISION, 0] + number);
+        let name = utf16(DRIVE_NAME) + [0, 0];
+        let out = Writer();
+        # the name is in UTF-16
+        out.u32le(1);
+        out.u32le(0);
+        out.u32le(name.len());
+        out.put(name);
+        this.send(CLIENT_NAME, out.bytes());
+    }
+
+    safe modifier func readAbilities(source: Reader): void {
+        let reader = source;
+        let count = reader.u16le();
+        reader.skip(2);
+        for (i in 0..count) {
+            let kind = reader.u16le();
+            let part = Reader(reader.take(reader.u16le() - 4));
+            if (kind == GENERAL_ABILITIES) {
+                # its version, the system's kind and version, the protocol's, and the requests it knows
+                part.skip(24);
+                this.tellsSignIn = (part.u32le() & TELLS_SIGN_IN) != 0;
+            }
+        }
+    }
+
+    safe modifier func sendAbilities(): void {
+        let out = Writer();
+        out.u16le(2);
+        out.u16le(0);
+        out.u16le(GENERAL_ABILITIES);
+        out.u16le(44);
+        out.u32le(2);
+        # the client's system: not told
+        out.zeros(8);
+        out.u16le(VERSION);
+        out.u16le(REVISION);
+        # every kind of request
+        out.u32le(0xffff);
+        out.u32le(0);
+        out.u32le(TELLS_SIGN_IN);
+        out.zeros(12);
+        out.u16le(DRIVE_ABILITIES);
+        out.u16le(8);
+        out.u32le(2);
+        this.send(CLIENT_ABILITIES, out.bytes());
+    }
+
+    ## Tells the server about the drive, or that there is none.
+    safe modifier func announce(): void {
+        if (this.announced) {
+            return;
+        }
+        this.announced = true;
+        let out = Writer();
+        if (this.folder.is_some()) {
+            out.u32le(1);
+            out.u32le(DRIVE);
+            out.u32le(DRIVE_NUMBER);
+            let name = utf8(DRIVE_NAME);
+            out.put(name);
+            out.zeros(8 - name.len());
+            # no longer name
+            out.u32le(0);
+        } else {
+            out.u32le(0);
+        }
+        this.send(DEVICES, out.bytes());
+    }
+
+    # --- requests -----------------------------------------------------------------------------------------------------
+
+    safe modifier func readRequest(source: Reader): void {
+        let reader = source;
+        let device = reader.u32le();
+        let id = reader.u32le();
+        let number = reader.u32le();
+        let kind = reader.u32le();
+        let part = reader.u32le();
+        match this.folder {
+            Some(folder) => {
+                if (kind == FOLDER and part != LIST) {
+                    # a wish to hear of changes, which stays open for good: RDOUP does not watch the folder
+                    return;
+                }
+                let outcome = this.handle(folder, kind, id, reader);
+                let out = Writer();
+                out.u32le(device);
+                out.u32le(number);
+                out.u32le(outcome.status);
+                out.put(outcome.content);
+                this.send(ANSWER, out.bytes());
+            },
+            None => {},
+        }
+    }
+
+    safe modifier func handle(folder: SharedFolder, kind: int, id: int, source: Reader): Outcome {
+        let reader = source;
+        if (kind == CREATE) {
+            return this.openPath(folder, reader);
+        }
+        let found = this.find(id);
+        match found {
+            Some(one) => {
+                if (kind == CLOSE) {
+                    return this.closeFile(folder, one);
+                }
+                if (kind == READ) {
+                    return onRead(folder, one, reader);
+                }
+                if (kind == WRITE) {
+                    return onWrite(folder, one, reader);
+                }
+                if (kind == QUERY_FILE) {
+                    return withSize(onQuery(folder, one, reader.u32le()));
+                }
+                if (kind == SET_FILE) {
+                    return onSet(folder, one, reader);
+                }
+                if (kind == FOLDER) {
+                    return withSize(onList(folder, one, reader));
+                }
+                if (kind == QUERY_DISK) {
+                    return withSize(onQueryDisk(reader.u32le()));
+                }
+                if (kind == CONTROL) {
+                    # no answer in it
+                    return Outcome(status = NOT_SUPPORTED, content = [0, 0, 0, 0]);
+                }
+                if (kind == LOCK) {
+                    # nobody else is there to be locked out
+                    return Outcome(status = DONE, content = [0, 0, 0, 0, 0]);
+                }
+                return Outcome(status = NOT_SUPPORTED, content = [0, 0, 0, 0, 0]);
+            },
+            None => {
+                return Outcome(status = UNKNOWN_FILE, content = [0, 0, 0, 0, 0]);
+            },
+        }
+    }
+
+    func find(id: int): Option[Opened] {
+        for (one in this.open) {
+            if (one.id == id) {
+                return Some(one);
+            }
+        }
+        return None;
+    }
+
+    safe modifier func openPath(folder: SharedFolder, source: Reader): Outcome {
+        let reader = source;
+        let rights = reader.u32le();
+        # the size to set aside, the attributes, and what others may do meanwhile
+        reader.skip(16);
+        let way = reader.u32le();
+        let options = reader.u32le();
+        let path = pathOf(reader.take(reader.u32le()));
+        let found = folder.look(path);
+        var directory = (options & WANTS_FOLDER) != 0;
+        var did = DID_OPEN;
+        match found {
+            Some(entry) => {
+                if (way == MAKE) {
+                    return refused(NAME_TAKEN);
+                }
+                if (directory and not entry.directory) {
+                    return refused(NOT_A_FOLDER);
+                }
+                if (entry.directory and (options & WANTS_FILE) != 0) {
+                    return refused(IS_A_FOLDER);
+                }
+                directory = entry.directory;
+                if (not directory and (way == REPLACE or way == EMPTY or way == EMPTY_OR_MAKE)) {
+                    did = DID_EMPTY;
+                }
+            },
+            None => {
+                if (way == OPEN or way == EMPTY) {
+                    return refused(NO_SUCH_FILE);
+                }
+                did = DID_MAKE;
+            },
+        }
+        var file = NO_FILE;
+        if (directory) {
+            if (did == DID_MAKE) {
+                match folder.createFolder(path) {
+                    Ok(done) => {},
+                    Err(why) => {
+                        return refused(statusOf(why));
+                    },
+                }
+            }
+        } else {
+            let answer = if (did == DID_OPEN) {
+                folder.open(path, (rights & WRITING_RIGHTS) != 0)
+            } else {
+                folder.create(path)
+            };
+            match answer {
+                Ok(number) => {
+                    file = number;
+                },
+                Err(why) => {
+                    return refused(statusOf(why));
+                },
+            }
+        }
+        this.lastId = this.lastId + 1;
+        let one = Opened(this.lastId, path, directory, file);
+        one.deleteOnClose = (options & DELETE_ON_CLOSE) != 0;
+        this.open.push(one);
+        let out = Writer();
+        out.u32le(this.lastId);
+        out.u8(did);
+        return Outcome(status = DONE, content = out.bytes());
+    }
+
+    safe modifier func closeFile(folder: SharedFolder, one: Opened): Outcome {
+        var others: list[Opened] = [];
+        for (other in this.open) {
+            if (other.id != one.id) {
+                others.push(other);
+            }
+        }
+        this.open = others;
+        if (one.file != NO_FILE) {
+            folder.close(one.file);
+        }
+        var status = DONE;
+        if (one.deleteOnClose) {
+            status = statusAfter(folder.remove(one.path));
+        }
+        return Outcome(status = status, content = [0, 0, 0, 0, 0]);
+    }
+}
+
+# --- one request each -------------------------------------------------------------------------------------------------
+
+## An opening that failed.
+func refused(status: int): Outcome {
+    return Outcome(status = status, content = [0, 0, 0, 0, 0]);
+}
+
+func statusOf(why: Refusal): int {
+    return match why {
+        Refusal.Missing => NO_SUCH_FILE,
+        Refusal.Exists => NAME_TAKEN,
+        Refusal.NotEmpty => NOT_EMPTY,
+        Refusal.Forbidden => DENIED,
+    };
+}
+
+func statusAfter(answer: Result[void, Refusal]): int {
+    return match answer {
+        Ok(done) => DONE,
+        Err(why) => statusOf(why),
+    };
+}
+
+## An outcome with the size of its content before it.
+func withSize(outcome: Outcome): Outcome {
+    let out = Writer();
+    safe {
+        out.u32le(outcome.content.len());
+        out.put(outcome.content);
+        if (outcome.content.len() == 0) {
+            out.u8(0);
+        }
+    }
+    return Outcome(status = outcome.status, content = out.bytes());
+}
+
+safe func onRead(folder: SharedFolder, one: Opened, source: Reader): Outcome {
+    let reader = source;
+    let count = reader.u32le();
+    let offset = readLong(reader);
+    if (one.directory or count > LARGEST_PORTION) {
+        return Outcome(status = DENIED, content = [0, 0, 0, 0]);
+    }
+    match folder.read(one.file, offset, count) {
+        Ok(data) => {
+            let out = Writer();
+            out.u32le(data.len());
+            out.put(data);
+            return Outcome(status = DONE, content = out.bytes());
+        },
+        Err(why) => {
+            return Outcome(status = statusOf(why), content = [0, 0, 0, 0]);
+        },
+    }
+}
+
+safe func onWrite(folder: SharedFolder, one: Opened, source: Reader): Outcome {
+    let reader = source;
+    let count = reader.u32le();
+    let offset = readLong(reader);
+    reader.skip(20);
+    let data = reader.take(count);
+    if (one.directory) {
+        return Outcome(status = DENIED, content = [0, 0, 0, 0, 0]);
+    }
+    let status = statusAfter(folder.write(one.file, offset, data));
+    let out = Writer();
+    out.u32le(if (status == DONE) { count } else { 0 });
+    out.u8(0);
+    return Outcome(status = status, content = out.bytes());
+}
+
+## The facts about a file, in the form that the server names by a number.
+safe func onQuery(folder: SharedFolder, one: Opened, form: int): Outcome {
+    match folder.look(one.path) {
+        Some(entry) => {
+            let out = Writer();
+            if (form == 4) {
+                putTimes(out, entry);
+                out.u32le(attributesOf(entry));
+            } else if (form == 5) {
+                putSizes(out, entry, true);
+                # one name leads to it
+                out.u32le(1);
+                out.u8(if (one.deleteOnClose) { 1 } else { 0 });
+                out.u8(if (entry.directory) { 1 } else { 0 });
+            } else if (form == 35) {
+                out.u32le(attributesOf(entry));
+                out.u32le(0);
+            } else {
+                return Outcome(status = NOT_SUPPORTED);
+            }
+            return Outcome(status = DONE, content = out.bytes());
+        },
+        None => {
+            return Outcome(status = NO_SUCH_FILE);
+        },
+    }
+}
+
+## Changes something about a file: its name, its size, or whether it goes when it is closed.
+safe func onSet(folder: SharedFolder, one: Opened, source: Reader): Outcome {
+    let reader = source;
+    let file = one;
+    let form = reader.u32le();
+    let size = reader.u32le();
+    reader.skip(24);
+    var status = DONE;
+    if (form == 10) {
+        let replaces = reader.u8() != 0;
+        reader.skip(1);
+        let target = pathOf(reader.take(reader.u32le()));
+        if (replaces and target != file.path) {
+            # nothing may be there; if that fails, so does the renaming
+            folder.remove(target);
+        }
+        status = statusAfter(folder.rename(file.path, target));
+        if (status == DONE) {
+            file.path = target;
+        }
+    } else if (form == 13) {
+        # an empty request means yes
+        file.deleteOnClose = reader.remaining() == 0 or reader.u8() != 0;
+        if (file.deleteOnClose and file.directory) {
+            match folder.list(file.path) {
+                Ok(entries) => {
+                    if (entries.len() > 0) {
+                        file.deleteOnClose = false;
+                        status = NOT_EMPTY;
+                    }
+                },
+                Err(why) => {
+                    status = statusOf(why);
+                },
+            }
+        }
+    } else if (form == 20 and not file.directory) {
+        status = statusAfter(folder.resize(file.file, readLong(reader)));
+    } else if (form != 4 and form != 19) {
+        # those two are the times and attributes, which stay as the system sets them, and room set aside
+        status = NOT_SUPPORTED;
+    }
+    let out = Writer();
+    out.u32le(size);
+    out.u8(0);
+    return Outcome(status = status, content = out.bytes());
+}
+
+## The next entry of a folder. The first request has a pattern for the names, the later ones ask for more.
+safe func onList(folder: SharedFolder, one: Opened, source: Reader): Outcome {
+    let reader = source;
+    let listing = one;
+    let form = reader.u32le();
+    let first = reader.u8() != 0;
+    let size = reader.u32le();
+    reader.skip(23);
+    if (first) {
+        let path = pathOf(reader.take(size));
+        let pattern = if (path.len() > 0) { path[path.len() - 1] } else { "*" };
+        listing.entries = [];
+        listing.given = 0;
+        match folder.list(listing.path) {
+            Ok(entries) => {
+                for (entry in entries) {
+                    if (fits(entry.name, pattern)) {
+                        listing.entries.push(entry);
+                    }
+                }
+            },
+            Err(why) => {
+                return Outcome(status = statusOf(why));
+            },
+        }
+        if (listing.entries.len() == 0) {
+            return Outcome(status = NO_SUCH_FILE);
+        }
+    }
+    if (listing.given >= listing.entries.len()) {
+        return Outcome(status = NO_MORE_FILES);
+    }
+    let entry = listing.entries[listing.given];
+    let name = utf16(entry.name);
+    let out = Writer();
+    # no entry follows this one, and its place in the folder is not told
+    out.u32le(0);
+    out.u32le(0);
+    if (form == 1 or form == 2 or form == 3) {
+        putTimes(out, entry);
+        putSizes(out, entry, false);
+        out.u32le(attributesOf(entry));
+    } else if (form != 12) {
+        return Outcome(status = NOT_SUPPORTED);
+    }
+    out.u32le(name.len());
+    if (form == 2 or form == 3) {
+        # no extended attributes
+        out.u32le(0);
+    }
+    if (form == 3) {
+        # no short name of the old kind
+        out.zeros(25);
+    }
+    out.put(name);
+    listing.given = listing.given + 1;
+    return Outcome(status = DONE, content = out.bytes());
+}
+
+## The facts about the drive.
+safe func onQueryDisk(form: int): Outcome {
+    let out = Writer();
+    let name = utf16(DRIVE_NAME);
+    if (form == 1) {
+        # when it was made, its serial number, and its label
+        out.zeros(8);
+        out.u32le(1);
+        out.u32le(name.len());
+        out.u8(0);
+        out.put(name);
+    } else if (form == 3) {
+        putLong(out, DISK_BLOCKS);
+        putLong(out, DISK_BLOCKS);
+        out.u32le(1);
+        out.u32le(BLOCK);
+    } else if (form == 4) {
+        # a disk
+        out.u32le(7);
+        out.u32le(0);
+    } else if (form == 5) {
+        # it keeps the case of names, and has any character in them
+        out.u32le(6);
+        out.u32le(255);
+        out.u32le(name.len());
+        out.put(name);
+    } else if (form == 7) {
+        putLong(out, DISK_BLOCKS);
+        putLong(out, DISK_BLOCKS);
+        putLong(out, DISK_BLOCKS);
+        out.u32le(1);
+        out.u32le(BLOCK);
+    } else {
+        return Outcome(status = NOT_SUPPORTED);
+    }
+    return Outcome(status = DONE, content = out.bytes());
+}
+
+# --- the parts of messages --------------------------------------------------------------------------------------------
+
+## The names in a Windows path, in UTF-16 with a zero at its end. xrdp writes some paths with the slashes of Linux, which
+## no Windows name can have.
+func pathOf(data: list[int]): list[string] {
+    let whole = bytesFromInts(toUtf8(fromUtf16(data))).decode();
+    var out: list[string] = [];
+    for (name in whole.replace("/", "\\").split("\\")) {
+        if (name.len() > 0) {
+            out.push(name);
+        }
+    }
+    return out;
+}
+
+## A number of 64 bits.
+safe func readLong(source: Reader): int {
+    let reader = source;
+    let low = reader.u32le();
+    return low | (reader.u32le() << 32);
+}
+
+safe func putLong(target: Writer, value: int): void {
+    let out = target;
+    out.u32le(value & 0xffffffff);
+    out.u32le((value >> 32) & 0xffffffff);
+}
+
+## When it was made, read, written and changed. Only one of the four is known.
+safe func putTimes(target: Writer, entry: Entry): void {
+    for (i in 0..4) {
+        putLong(target, entry.changed // 100 + YEAR_1970);
+    }
+}
+
+## The bytes in a file and the room it takes; the server wants the second first when it asks about one file.
+safe func putSizes(target: Writer, entry: Entry, roomFirst: bool): void {
+    let size = if (entry.directory) { 0 } else { entry.size };
+    let room = (size + BLOCK - 1) // BLOCK * BLOCK;
+    putLong(target, if (roomFirst) { room } else { size });
+    putLong(target, if (roomFirst) { size } else { room });
+}
+
+func attributesOf(entry: Entry): int {
+    return if (entry.directory) { FOLDER_ATTRIBUTE } else { FILE_ATTRIBUTE };
+}
+
+## Whether a name fits a pattern, where "*" stands for any letters and "?" for one. Windows tells no capitals apart.
+pub func fits(name: string, pattern: string): bool {
+    if (pattern == "*" or pattern == "*.*") {
+        return true;
+    }
+    let letters = codePoints(utf8(name.to_lowercase()));
+    let wanted = codePoints(utf8(pattern.to_lowercase()));
+    var at = 0;
+    var next = 0;
+    # where to go back to when the letters after a "*" turn out not to fit
+    var star = -1;
+    var resume = 0;
+    while (at < letters.len()) {
+        if (next < wanted.len() and wanted[next] == 42) {
+            star = next;
+            resume = at;
+            next = next + 1;
+        } else if (next < wanted.len() and (wanted[next] == 63 or wanted[next] == letters[at])) {
+            at = at + 1;
+            next = next + 1;
+        } else if (star >= 0) {
+            resume = resume + 1;
+            at = resume;
+            next = star + 1;
+        } else {
+            return false;
+        }
+    }
+    while (next < wanted.len() and wanted[next] == 42) {
+        next = next + 1;
+    }
+    return next == wanted.len();
+}

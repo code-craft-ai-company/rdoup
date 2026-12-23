@@ -1,0 +1,86 @@
+@mode(host.native)
+
+# app.wayland: RDOUP on Linux, in a Wayland window. `main_linux.lphc` and `main_linux_sound.lphc` start it.
+
+from loup.ui.error import (UiError);
+from loup.ui.backend.contract import (FrameInputs, Platform);
+from loup.ui.backend.wayland.backend import (WlConfig, WlRun, wlAcquire, wlBackend, wlOpen, wlPorts, wlRun,
+    wlRunClient, wlUseAudio);
+from loup.ui.backend.common.audioplug import (AudioPlug);
+from loup.ui.backend.wayland.client import (WlClient);
+from loup.ui.core.ui import (Ui);
+from loup.ui.text.atlas_bundled import (bundledFacePort);
+from app.app import (FRAMES_PER_TURN, Host, openApp);
+from files.posix import (posixFiles);
+from link.linux import (linuxCalls);
+from link.posix import (posixRandom);
+
+const WIDTH: int = 1024;
+const HEIGHT: int = 720;
+
+## Where a Linux program keeps its settings.
+func settingsFolder(): string {
+    return match runtime.env("XDG_CONFIG_HOME") {
+        Some(folder) => folder + "/rdoup",
+        None => runtime.env("HOME").unwrap_or(".") + "/.config/rdoup",
+    };
+}
+
+safe func run(address: string, plug: Option[AudioPlug]): Result[void, UiError] {
+    unique let client = WlClient();
+    let system = wlAcquire()?;
+    wlOpen(system, edits: client, WlConfig(width = WIDTH, height = HEIGHT, title = "RDOUP", appId = "ai.code-craft.rdoup"))?;
+    match plug {
+        Some(device) => {
+            wlUseAudio(edits: client, device)?;
+        },
+        None => {},
+    }
+    let host = Host(
+        sockets = linuxCalls(runtime.net()),
+        random = posixRandom,
+        store = wlBackend().surface.storeSpan,
+        pictures = true,
+        audio = wlBackend().audio,
+        platform = Platform.Wayland,
+        files = posixFiles(runtime.fs()),
+        home = runtime.env("HOME").unwrap_or("."),
+        folder = settingsFolder()
+    );
+    unique let ui = Ui();
+    unique let pending = FrameInputs();
+    unique let state = WlRun();
+    state.deadline = 0;
+    # a test aid: a hash of every pixel of every frame
+    state.hashCanvas = false;
+    let app = openApp(edits: ui, wlPorts(Some(bundledFacePort())), host, address)?;
+    # `closes` counts the times the user asked for the window to be closed
+    while (client.closes == 0) {
+        app.between(edits: ui)?;
+        match app.client() {
+            Some(frames) => {
+                wlRunClient(edits: client, edits: ui, edits: pending, edits: state, FRAMES_PER_TURN, true, frames)?;
+            },
+            None => {
+                wlRun(edits: client, edits: ui, edits: pending, edits: state, 1, true)?;
+            },
+        }
+    }
+    app.disconnect();
+    return Ok(());
+}
+
+## Runs RDOUP until its window is closed, and answers with the program's exit code. `plug` is a sound device for the
+## window, if there is one.
+pub safe func runOnWayland(plug: Option[AudioPlug]): int {
+    let args = runtime.args();
+    match run(if (args.len() > 0) { args[0] } else { "" }, plug) {
+        Ok(_) => {
+            return 0;
+        },
+        Err(problem) => {
+            println("rdoup: no window. Is a Wayland compositor running (WAYLAND_DISPLAY)?");
+            return 1;
+        },
+    }
+}

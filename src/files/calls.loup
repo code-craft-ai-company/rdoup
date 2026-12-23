@@ -1,0 +1,21 @@
+@mode(host.native)
+
+# files.calls: what RDOUP needs from an operating system to read and write anywhere in a file, which Loup's `io.fs`
+# does not offer. Each system has a module that fills this in.
+
+pub const NO_FILE: int = -1;
+
+pub struct FileCalls {
+    ## Opens a file that exists; `NO_FILE` when that fails. The second argument is whether to write as well.
+    pub open: fn(string, bool): int;
+    ## Makes a file, or empties the one there is, and opens it.
+    pub create: fn(string): int;
+    ## (file, memory, count, offset): how many bytes were read or written, or a negative number.
+    pub read: fn(int, int, int, int): int;
+    pub write: fn(int, int, int, int): int;
+    pub resize: fn(int, int): bool;
+    pub close: fn(int): void;
+    ## Memory for the bytes on their way, and its release.
+    pub allocate: fn(int): int;
+    pub release: fn(int): void;
+}

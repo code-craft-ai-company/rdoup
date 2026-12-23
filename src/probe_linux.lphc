@@ -2,20 +2,26 @@
 
 # probe: connects without a window, waits for the picture to settle and writes it to a file.
 #
-#     probe ADDRESS PASSWORD PICTURE.ppm
+#     probe ADDRESS PASSWORD PICTURE.ppm [FOLDER]
 #     probe rdp://alex@10.0.0.7 secret desktop.ppm
 #
 # It checks the protocol against a real server on a machine with no display, and is the shortest complete example of
-# a session: a link, a protocol, and a loop that moves bytes between them.
+# a session: a link, a protocol, and a loop that moves bytes between them. A licence that the server issues goes in a
+# folder "licences" where the program was started.
 
 from io.fs import (writeBytes);
 from system.time import (monotonicNs, sleepNs);
 from app.address import (parseAddress);
 from app.connection import (Connection);
+from app.licences import (LicenceFiles);
 from app.sessions import (openSession);
+from base.folder import (SharedFolder);
 from base.framebuffer import (Framebuffer);
+from base.local import (LocalComputer);
 from base.session import (Login, Phase);
 from base.wire import (utf8);
+from files.folder import (LocalFolder);
+from files.posix import (posixFiles);
 from link.posix import (posixRandom);
 from link.linux import (linuxCalls);
 from link.tcp import (TcpLink);
@@ -38,6 +44,11 @@ func toPpm(screen: Framebuffer): list[int] {
     return out;
 }
 
+## The folder to share, if the command names one.
+func sharedFolder(args: list[string]): Option[SharedFolder] {
+    return if (args.len() > 3) { Some(LocalFolder(posixFiles(runtime.fs()), args[3])) } else { None };
+}
+
 safe func main(): int {
     let args = runtime.args();
     if (args.len() < 3) {
@@ -47,7 +58,9 @@ safe func main(): int {
     match parseAddress(args[0]) {
         Ok(address) => {
             let login = Login(user = address.user, domain = address.domain, password = args[1]);
-            let session = openSession(address.protocol, login, posixRandom, 1024, 768);
+            let licences = LicenceFiles(".", posixRandom);
+            let local = LocalComputer(posixRandom, licences, true, sharedFolder(args));
+            let session = openSession(address.protocol, login, local, 1024, 768);
             let link = TcpLink(linuxCalls(runtime.net()), address.host, address.port);
             return watch(Connection(session, link), args[2]);
         },

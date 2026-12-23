@@ -1,0 +1,24 @@
+@mode(host.dual)
+
+# base.local: what a session may use of the computer that RDOUP runs on.
+
+from base.folder import (SharedFolder);
+from base.licences import (LicenceStore);
+
+pub class LocalComputer {
+    ## Random bytes, fit for keys.
+    pub let random: fn(int): list[int];
+    pub let licences: LicenceStore;
+    ## Whether the system's clipboard can hold a picture for other programs.
+    pub let pictures: bool;
+    ## A folder for the remote computer to use, if the user named one.
+    pub let folder: Option[SharedFolder];
+
+    new(random: fn(int): list[int], licences: LicenceStore, pictures: bool,
+            folder: Option[SharedFolder]) {
+        this.random = random;
+        this.licences = licences;
+        this.pictures = pictures;
+        this.folder = folder;
+    }
+}

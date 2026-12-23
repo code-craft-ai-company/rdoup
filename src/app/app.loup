@@ -14,25 +14,32 @@ from loup.ui.error import (UiError);
 from loup.ui.fixed import (DeviceRect, Fixed, Point, Size);
 from loup.ui.mem import (TextByteSource);
 from loup.ui.backend.common.frameclient import (FrameClient);
-from loup.ui.backend.contract import (CursorShape, FrameInputs, InputEvent, Platform, WheelUnit, KEY_ALT, KEY_CTRL, KEY_DELETE,
-    KEY_END, KEY_HOME, MOD_ALT, MOD_CTRL, inputCount, inputEvent, inputRecord);
+from loup.ui.backend.contract import (AudioSinkHost, CursorShape, FrameInputs, InputEvent, Platform, WheelUnit,
+    KEY_ALT, KEY_CTRL, KEY_DELETE, KEY_END, KEY_HOME, MOD_ALT, MOD_CTRL, inputCount, inputEvent, inputRecord);
 from loup.ui.core.frame import (DamageSet, damageAdd, damageFinish, damageNone);
 from loup.ui.core.ports import (Ports);
 from loup.ui.core.ui import (Ui, surfaceRect);
 from loup.ui.core.windows import (windowRepaint, windowResize, windowScale, windowSize);
 from loup.ui.paint.tile import (Tile);
+from io.fs import (isDir);
 from system.time import (sleepNs);
-from app.address import (parseAddress);
+from app.address import (Protocol, parseAddress);
 from app.clipboard import (LocalClipboard);
 from app.connection import (Connection);
 from app.form import (Form, FormState, Wish, buildForm, fieldText);
 from app.keys import (Keyboard);
+from app.licences import (LicenceFiles);
 from app.pointer import (DrawnPointer);
 from app.sessions import (openSession);
+from app.speaker import (Speaker);
 from app.trust import (KnownComputers, Standing);
 from app.viewport import (Viewport, fit, toRemote, toWindow, windowRow);
+from base.folder import (SharedFolder);
 from base.framebuffer import (Area, BLACK);
+from base.local import (LocalComputer);
 from base.session import (Key, Login, Phase, RemoteSession, LEFT_BUTTON, MIDDLE_BUTTON, RIGHT_BUTTON);
+from files.calls import (FileCalls);
+from files.folder import (LocalFolder);
 from link.calls import (SocketCalls);
 from link.tcp import (TcpLink);
 
@@ -53,7 +60,14 @@ pub struct Host {
     pub random: fn(int): list[int];
     ## Puts pixels in the window: (window, row, first column, pixels, first pixel, count).
     pub store: fn(int, int, int, reads Tile, int, int): void;
+    ## Whether Loup UI passes on copied pictures here.
+    pub pictures: bool;
+    ## Plays sound; none where the system has no way to.
+    pub audio: Option[AudioSinkHost];
     pub platform: Platform;
+    pub files: FileCalls;
+    ## The user's own folder, which "~" stands for.
+    pub home: string;
     ## The folder for RDOUP's own files.
     pub folder: string;
 }
@@ -80,6 +94,7 @@ pub class App {
     let clipboard: LocalClipboard;
     let keyboard: Keyboard;
     let drawnPointer: DrawnPointer;
+    let speaker: Speaker;
     ## Whether the window system's own pointer is hidden.
     var arrowHidden: bool = false;
     var buttons: int = 0;
@@ -96,7 +111,8 @@ pub class App {
         this.size = Size.zero();
         this.keyboard = Keyboard();
         this.drawnPointer = DrawnPointer();
-        this.clipboard = LocalClipboard();
+        this.clipboard = LocalClipboard(host.pictures);
+        this.speaker = Speaker(host.audio);
         this.view = fit(1, 1, 1, 1);
     }
 
@@ -131,12 +147,19 @@ pub class App {
             Some(connection) => {
                 let busy = connection.turn();
                 if (this.remote) {
-                    this.rest(busy or inputCount(inputs) > 0);
+                    var acted = false;
                     for (i in 0..inputCount(inputs)) {
-                        this.remoteEvent(connection.session, inputEvent(inputs, inputRecord(inputs, i)));
+                        let event = inputEvent(inputs, inputRecord(inputs, i));
+                        # the sound device reports in every frame, which says nothing about the user
+                        if (not this.speaker.hears(event)) {
+                            acted = true;
+                            this.remoteEvent(connection.session, event);
+                        }
                     }
                     this.keyboard.settle(connection.session);
                     connection.flush();
+                    this.speaker.turn(connection.session.takeSound());
+                    this.rest(busy or acted);
                     return this.paint(connection.session);
                 }
             },
@@ -204,7 +227,7 @@ pub class App {
                 this.clipboard.look();
             },
             InputEvent.ClipboardData(request, kind, source, schema) => {
-                this.clipboard.arrived(session, request, bytesOf(source));
+                this.clipboard.arrived(session, request, kind, bytesOf(source));
             },
             InputEvent.ClipboardRender(request, kind) => {
                 this.clipboard.asked(request, kind);
@@ -428,21 +451,54 @@ pub class App {
                 return this.show(edits: ui, FormState.Idle, problem);
             },
             Ok(address) => {
+                var lent: Option[SharedFolder] = None;
+                match this.sharedFolder(fieldText(edits: ui, this.form.folder), address.protocol) {
+                    Ok(folder) => {
+                        lent = folder;
+                    },
+                    Err(problem) => {
+                        return this.show(edits: ui, FormState.Idle, problem);
+                    },
+                }
                 let typed = fieldText(edits: ui, this.form.user);
                 let login = Login(
                     user = if (typed.len() > 0) { typed } else { address.user },
                     domain = address.domain,
                     password = fieldText(edits: ui, this.form.password)
                 );
+                let licences = LicenceFiles(this.host.folder, this.host.random);
+                let local = LocalComputer(this.host.random, licences, this.host.pictures, lent);
                 # a Windows session is made as large as the window
                 let window = surfaceRect(ui.core, 0);
-                let session = openSession(address.protocol, login, this.host.random, window.x1, window.y1);
+                let session = openSession(address.protocol, login, local, window.x1, window.y1);
                 this.disconnect();
                 this.computer = i"{$ address.host $}:{$ address.port $}";
                 this.connection = Some(Connection(session, TcpLink(this.host.sockets, address.host, address.port)));
             },
         }
         return Ok(());
+    }
+
+    ## The folder that the form names, none when that field is empty, or what is wrong with it.
+    func sharedFolder(typed: string, protocol: Protocol): Result[Option[SharedFolder], string] {
+        if (typed.len() == 0) {
+            return Ok(None);
+        }
+        match protocol {
+            Protocol.Vnc => {
+                return Err("Only Remote Desktop can share a folder. Leave that field empty for VNC.");
+            },
+            Protocol.Rdp => {},
+        }
+        let path = if (typed.starts_with("~")) { this.host.home + typed.slice(1, typed.len()) } else { typed };
+        if (not isDir(path)) {
+            return Err("There is no folder with that name on this computer.");
+        }
+        try {
+            return Ok(Some(LocalFolder(this.host.files, path)));
+        } catch (IoError as problem) {
+            return Err("That folder cannot be opened.");
+        }
     }
 
     ## Ends the connection and shows the form again, with the reason on it.
@@ -480,6 +536,7 @@ pub class App {
             None => {},
         }
         this.connection = None;
+        this.speaker.stop();
         this.leaving = false;
         this.buttons = 0;
         this.viewFor = -1;
@@ -495,10 +552,10 @@ func rectOf(area: Area): DeviceRect {
 }
 
 func bytesOf(source: TextByteSource): list[int] {
-    let byteAt = source.byteAt;
+    let readByte = source.byteAt;
     var out: list[int] = [];
     for (i in 0..source.length) {
-        out.push(byteAt(i));
+        out.push(readByte(i));
     }
     return out;
 }

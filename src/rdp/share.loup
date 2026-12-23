@@ -4,8 +4,8 @@
 # 2.2.7 and 2.2.8).
 
 from base.session import (Login);
+from base.text import (utf16);
 from base.wire import (ProtocolError, Reader, Writer);
-from rdp.ntlm import (utf16);
 from rdp.pointer import (SHAPES_KEPT);
 
 pub const DEMAND_ACTIVE: int = 1;
@@ -26,13 +26,6 @@ pub const CONTROL_COOPERATE: int = 4;
 
 ## The start of the messages before the desktop is shared: which kind of message it is.
 pub const SECURITY_INFO: int = 0x0040;
-pub const SECURITY_LICENCE: int = 0x0080;
-
-const LICENCE_REQUEST: int = 0x01;
-const LICENCE_STATUS: int = 0xff;
-const VALID_CLIENT: int = 7;
-const NO_LICENCE: int = 2;
-const NO_TRANSITION: int = 2;
 
 const CAN_GENERAL: int = 1;
 const CAN_BITMAP: int = 2;
@@ -105,51 +98,6 @@ pub func clientInfo(login: Login): list[int] {
         out.zeros(172);
         out.u32le(0);
         out.u32le(LESS_TO_DRAW);
-        out.u16le(0);
-    }
-    return out.bytes();
-}
-
-## The server's word on licences.
-pub enum Licence {
-    ## The client is welcome, which servers without a licence service say at once.
-    Granted,
-    ## The server asks for a licence.
-    Asked,
-}
-
-pub func readLicence(data: list[int]): Licence {
-    let input = Reader(data);
-    safe {
-        input.skip(4);
-        let kind = input.u8();
-        input.skip(3);
-        if (kind == LICENCE_REQUEST) {
-            return Licence.Asked;
-        }
-        if (kind != LICENCE_STATUS) {
-            throw ProtocolError("the server wants a Remote Desktop licence, which RDOUP does not have");
-        }
-        let code = input.u32le();
-        if (code != VALID_CLIENT) {
-            throw ProtocolError(i"the server's licensing refused the connection (code {$ code $})");
-        }
-    }
-    return Licence.Granted;
-}
-
-## The answer of a client that has no licence. xrdp asks out of habit and then goes on; a Windows server with the
-## Remote Desktop Services role may insist, and hang up.
-pub func noLicence(): list[int] {
-    let out = Writer();
-    safe {
-        out.u32le(SECURITY_LICENCE);
-        # version 3 of licensing, and 16 bytes from the kind on
-        out.put([LICENCE_STATUS, 3, 16, 0]);
-        out.u32le(NO_LICENCE);
-        out.u32le(NO_TRANSITION);
-        # an empty explanation
-        out.u16le(4);
         out.u16le(0);
     }
     return out.bytes();

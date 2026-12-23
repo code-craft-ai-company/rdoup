@@ -4,6 +4,8 @@
 #
 # RDOUP's own form is UTF-8. A *code point* is a character's number in Unicode.
 
+from base.wire import (utf8);
+
 const REPLACEMENT: int = 0xfffd;
 const LINE_FEED: int = 10;
 const CARRIAGE_RETURN: int = 13;
@@ -131,4 +133,9 @@ pub func withoutReturns(points: list[int]): list[int] {
         }
     }
     return out;
+}
+
+## A string in UTF-16, the low byte first, as Windows sends it.
+pub func utf16(text: string): list[int] {
+    return toUtf16(codePoints(utf8(text)));
 }
