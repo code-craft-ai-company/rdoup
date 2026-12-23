@@ -1,0 +1,376 @@
+@mode(host.native)
+
+# app.window: RDOUP's main window. The saved connections are on the left, and one page is on the right: a connection,
+# the editor, the settings, or a welcome when there is nothing to show.
+#
+# The window finds its own way between its pages. What only the app can do, such as connecting, it answers from `turn`.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Axis, Thickness);
+from loup.ui.backend.contract import (Platform);
+from loup.ui.controls.app_router import (appRouter);
+from loup.ui.controls.host import (controlsInstall);
+from loup.ui.core.element import (ElementKind, NodeId, appendChild, elementNew);
+from loup.ui.core.input import (inputUsePlatform);
+from loup.ui.core.layout import (DockSide, ScrollMode);
+from loup.ui.core.ports import (Ports);
+from loup.ui.core.props import (setDock, setMargin, setMaxWidth, setScrollModes);
+from loup.ui.core.route import (projectionSlot);
+from loup.ui.core.ui import (Preload, Ui, defaultBudgets, uiCreate, uiRoot, uiSetProjection, uiSetRouter);
+from loup.ui.theme.roles import (ButtonKind, C_TEXT_PRIMARY, C_TEXT_SECONDARY, TY_BODY, TY_TITLE);
+from system.time import (realtimeNs);
+from app.details import (Details, Progress, addDetails);
+from app.editor import (Editor, addEditor);
+from app.look import (PushButton, addButton, addText, loadLook, useAppearance);
+from app.options import (Options, addOptions);
+from app.saved import (SavedConnection, SavedConnections, newConnection, tidied);
+from app.settings import (Settings);
+from app.sidebar import (Sidebar, addSidebar);
+from app.widgets import (addEmblem, addStack, showWhen, units);
+
+const PAGE_WIDTH: int = 640;
+const PAGE_MARGIN: int = 36;
+const NOT_KEPT: string = "This could not be written to RDOUP's folder, and will be forgotten.";
+const SECOND: int = 1000000000;
+## The number of a connection that is not among the saved ones.
+const UNSAVED: int = -1;
+
+## What the user wants that is not the window's own work.
+pub enum Request {
+    Nothing,
+    Connect,
+    Trust,
+    Cancel,
+}
+
+enum Page {
+    Welcome,
+    Details,
+    Editor,
+    Options,
+}
+
+## The time in seconds since 1970.
+func secondsNow(): int {
+    return realtimeNs() / SECOND;
+}
+
+pub class MainWindow {
+    let saved: SavedConnections;
+    pub let settings: Settings;
+    let sidebar: Sidebar;
+    let details: Details;
+    let editor: Editor;
+    let options: Options;
+    let welcome: NodeId;
+    let start: PushButton;
+    var page: Page = Page.Welcome;
+    ## The connection on the details page, and its number among the saved ones.
+    var current: SavedConnection;
+    var number: int = UNSAVED;
+    ## Whether there is such a connection.
+    var hasCurrent: bool = false;
+    ## Whether the editor is making a new connection, not changing the current one.
+    var isNew: bool = false;
+    ## Whether something changed that has not been drawn.
+    var changed: bool = true;
+
+    new(saved: SavedConnections, settings: Settings, sidebar: Sidebar, details: Details, editor: Editor,
+            options: Options, welcome: NodeId, start: PushButton) {
+        this.saved = saved;
+        this.settings = settings;
+        this.sidebar = sidebar;
+        this.details = details;
+        this.editor = editor;
+        this.options = options;
+        this.welcome = welcome;
+        this.start = start;
+        this.current = newConnection();
+    }
+
+    ## Whether the window changed since the last call.
+    pub modifier func takeChanged(): bool {
+        let changed = this.changed;
+        this.changed = false;
+        return changed;
+    }
+
+    safe modifier func turnTo(edits ui: Ui, page: Page): Result[void, UiError] {
+        this.page = page;
+        this.changed = true;
+        showWhen(edits: ui.core.elements, this.welcome, page == Page.Welcome)?;
+        showWhen(edits: ui.core.elements, this.details.page(), page == Page.Details)?;
+        showWhen(edits: ui.core.elements, this.editor.page, page == Page.Editor)?;
+        return showWhen(edits: ui.core.elements, this.options.page, page == Page.Options);
+    }
+
+    ## Shows a saved connection.
+    pub safe modifier func openSaved(edits ui: Ui, number: int): Result[void, UiError] {
+        this.number = number;
+        this.current = this.saved.at(number);
+        this.hasCurrent = true;
+        this.sidebar.select(edits: ui, Some(number))?;
+        this.details.open(edits: ui, this.current, true, secondsNow())?;
+        return this.turnTo(edits: ui, Page.Details);
+    }
+
+    ## Shows a connection that is not among the saved ones.
+    pub safe modifier func openUnsaved(edits ui: Ui, connection: SavedConnection): Result[void, UiError] {
+        this.number = UNSAVED;
+        this.current = connection;
+        this.hasCurrent = true;
+        this.sidebar.select(edits: ui, None)?;
+        this.details.open(edits: ui, connection, false, secondsNow())?;
+        this.details.password.focus(edits: ui);
+        return this.turnTo(edits: ui, Page.Details);
+    }
+
+    ## Goes back to the connection that was shown last, or to the welcome.
+    safe modifier func openLast(edits ui: Ui): Result[void, UiError] {
+        if (not this.hasCurrent) {
+            this.sidebar.select(edits: ui, None)?;
+            return this.turnTo(edits: ui, Page.Welcome);
+        }
+        if (this.number == UNSAVED) {
+            return this.openUnsaved(edits: ui, this.current);
+        }
+        return this.openSaved(edits: ui, this.number);
+    }
+
+    safe modifier func openEditor(edits ui: Ui, connection: SavedConnection, isNew: bool): Result[void, UiError] {
+        this.isNew = isNew;
+        if (isNew) {
+            this.sidebar.select(edits: ui, None)?;
+        }
+        this.editor.open(edits: ui, connection, isNew)?;
+        return this.turnTo(edits: ui, Page.Editor);
+    }
+
+    ## Says on the details page that a file could not be written.
+    safe modifier func admit(edits ui: Ui, kept: bool): Result[void, UiError] {
+        if (not kept) {
+            this.details.show(edits: ui, Progress.Failed, NOT_KEPT)?;
+        }
+        return Ok(());
+    }
+
+    safe modifier func addSaved(edits ui: Ui, connection: SavedConnection): Result[void, UiError] {
+        let kept = this.saved.add(connection);
+        this.sidebar.refresh(edits: ui)?;
+        let number = this.saved.count() - 1;
+        this.openSaved(edits: ui, number)?;
+        this.sidebar.scrollTo(edits: ui, number)?;
+        this.details.password.focus(edits: ui);
+        return this.admit(edits: ui, kept);
+    }
+
+    ## Saves what the editor holds, unless something is wrong with it.
+    safe modifier func finishEditing(edits ui: Ui): Result[void, UiError] {
+        this.changed = true;
+        match tidied(this.editor.typed(edits: ui)) {
+            Err(problem) => {
+                return this.editor.complain(edits: ui, problem);
+            },
+            Ok(connection) => {
+                if (this.isNew) {
+                    return this.addSaved(edits: ui, connection);
+                }
+                let kept = this.saved.change(this.number, connection);
+                this.sidebar.refresh(edits: ui)?;
+                this.openSaved(edits: ui, this.number)?;
+                return this.admit(edits: ui, kept);
+            },
+        }
+    }
+
+    safe modifier func removeCurrent(edits ui: Ui): Result[void, UiError] {
+        let kept = this.saved.remove(this.number);
+        this.sidebar.refresh(edits: ui)?;
+        this.hasCurrent = false;
+        if (this.saved.count() == 0) {
+            return this.openLast(edits: ui);
+        }
+        # the one that took its place, or the last one
+        let next = if (this.number < this.saved.count()) { this.number } else { this.saved.count() - 1 };
+        this.openSaved(edits: ui, next)?;
+        return this.admit(edits: ui, kept);
+    }
+
+    ## Follows the user, and answers what the app must do. Going to another page ends a connection that is being made.
+    pub safe modifier func turn(edits ui: Ui): Result[Request, UiError] {
+        let opened = this.sidebar.wasOpened();
+        let selected = this.sidebar.newlySelected(edits: ui)?;
+        let wantsNew = this.sidebar.add.pressed(edits: ui) or this.start.pressed(edits: ui);
+        let wantsSettings = this.sidebar.settings.pressed(edits: ui);
+        if (wantsNew) {
+            this.openEditor(edits: ui, newConnection(), true)?;
+            return Ok(Request.Cancel);
+        }
+        if (wantsSettings) {
+            this.sidebar.select(edits: ui, None)?;
+            this.options.open(edits: ui, this.settings)?;
+            this.turnTo(edits: ui, Page.Options)?;
+            return Ok(Request.Cancel);
+        }
+        match selected {
+            Some(number) => {
+                this.openSaved(edits: ui, number)?;
+                if (not opened) {
+                    return Ok(Request.Cancel);
+                }
+            },
+            None => {},
+        }
+        return match this.page {
+            Page.Welcome => Ok(Request.Nothing),
+            Page.Details => this.turnDetails(edits: ui, opened),
+            Page.Editor => this.turnEditor(edits: ui),
+            Page.Options => this.turnOptions(edits: ui),
+        };
+    }
+
+    ## `opened` says that the connection was double-clicked, which connects when a password is there.
+    safe modifier func turnDetails(edits ui: Ui, opened: bool): Result[Request, UiError] {
+        let pressed = this.details.connect.pressed(edits: ui);
+        let userEntered = this.details.user.entered(edits: ui);
+        let passwordEntered = this.details.password.entered(edits: ui);
+        if (this.details.cancel.pressed(edits: ui)) {
+            return Ok(Request.Cancel);
+        }
+        if (this.details.trust.pressed(edits: ui)) {
+            return Ok(Request.Trust);
+        }
+        if (this.details.save.pressed(edits: ui)) {
+            this.addSaved(edits: ui, this.current)?;
+            return Ok(Request.Cancel);
+        }
+        if (this.details.edit.pressed(edits: ui)) {
+            this.openEditor(edits: ui, this.current, false)?;
+            return Ok(Request.Cancel);
+        }
+        let isFree = this.details.progress == Progress.Idle or this.details.progress == Progress.Failed;
+        if (isFree and (pressed or userEntered or passwordEntered)) {
+            return Ok(Request.Connect);
+        }
+        if (isFree and opened) {
+            if (this.password(edits: ui).len() > 0) {
+                return Ok(Request.Connect);
+            }
+            this.details.password.focus(edits: ui);
+            this.changed = true;
+        }
+        return Ok(Request.Nothing);
+    }
+
+    safe modifier func turnEditor(edits ui: Ui): Result[Request, UiError] {
+        if (this.editor.cancel.pressed(edits: ui)) {
+            this.openLast(edits: ui)?;
+        } else if (this.editor.reallyRemove.pressed(edits: ui)) {
+            this.removeCurrent(edits: ui)?;
+        } else if (this.editor.wantsSave(edits: ui)) {
+            this.finishEditing(edits: ui)?;
+        } else if (this.editor.turn(edits: ui)?) {
+            this.changed = true;
+        }
+        return Ok(Request.Nothing);
+    }
+
+    safe modifier func turnOptions(edits ui: Ui): Result[Request, UiError] {
+        if (this.options.turn(edits: ui, edits: this.settings)?) {
+            this.settings.keep();
+            useAppearance(edits: ui, this.settings.appearance)?;
+            this.changed = true;
+        }
+        return Ok(Request.Nothing);
+    }
+
+    ## The connection on the page, with the user name that was typed there.
+    pub safe func chosen(edits ui: Ui): SavedConnection {
+        var connection = this.current;
+        connection.user = this.details.user.text(edits: ui);
+        return connection;
+    }
+
+    pub safe func password(edits ui: Ui): string {
+        return this.details.password.text(edits: ui);
+    }
+
+    ## Shows how connecting is going.
+    pub safe modifier func show(edits ui: Ui, progress: Progress, sentence: string): Result[void, UiError] {
+        this.changed = true;
+        return this.details.show(edits: ui, progress, sentence);
+    }
+
+    ## Notes that the connection on the page was made.
+    pub safe modifier func noteUse(edits ui: Ui): Result[void, UiError] {
+        this.current.used = secondsNow();
+        if (this.number != UNSAVED) {
+            # without the file, only the time is lost
+            this.saved.change(this.number, this.current);
+        }
+        return this.details.describe(edits: ui, this.current, this.number != UNSAVED, secondsNow());
+    }
+}
+
+## The colour of everything until the theme's colours arrive.
+func plainWhite(role: int): int {
+    return 0xffffffff;
+}
+
+## An empty page in the part of the window beside the sidebar. It scrolls when the window is small.
+func addPage(edits ui: Ui, pages: NodeId): Result[tuple[NodeId, NodeId], UiError] {
+    let scroll = elementNew(edits: ui.core.elements, ElementKind.Scroll, 0)?;
+    setScrollModes(edits: ui.core.elements, scroll, ScrollMode.Disabled, ScrollMode.Auto)?;
+    appendChild(edits: ui.core.elements, pages, scroll)?;
+    let column = addStack(edits: ui.core.elements, scroll, Axis.Vertical, 18)?;
+    setMargin(edits: ui.core.elements, column, Thickness.uniform(units(PAGE_MARGIN)))?;
+    setMaxWidth(edits: ui.core.elements, column, units(PAGE_WIDTH))?;
+    return Ok((scroll, column));
+}
+
+## The page for a list with nothing in it. Answers the page's button.
+safe func addWelcome(edits ui: Ui, column: NodeId): Result[PushButton, UiError] {
+    addEmblem(edits: ui.core.elements, column, 88)?;
+    addText(edits: ui.core, column, "Your computers, from here", TY_TITLE, C_TEXT_PRIMARY)?;
+    let about = "RDOUP shows you the screen of another computer, and lets you use its mouse and keyboard. "
+        + "It reaches Windows by Remote Desktop, a Mac by Screen Sharing, and Linux by VNC.";
+    addText(edits: ui.core, column, about, TY_BODY, C_TEXT_SECONDARY)?;
+    return addButton(edits: ui, column, ButtonKind.Primary, "Add a connection");
+}
+
+## Builds the window in `ui`. `folder` is where RDOUP keeps its files.
+pub safe func buildWindow(edits ui: Ui, ports: Ports, platform: Platform,
+        folder: string): Result[MainWindow, UiError] {
+    uiCreate(edits: ui, ports, defaultBudgets(), Preload(roleCount = 1, roleColor = plainWhite))?;
+    loadLook(edits: ui, platform)?;
+    controlsInstall(edits: ui)?;
+    uiSetRouter(edits: ui, appRouter());
+    uiSetProjection(edits: ui, projectionSlot);
+    inputUsePlatform(edits: ui.core.input, platform)?;
+    let settings = Settings(folder);
+    useAppearance(edits: ui, settings.appearance)?;
+    let saved = SavedConnections(folder);
+
+    let dock = elementNew(edits: ui.core.elements, ElementKind.Dock, 0)?;
+    appendChild(edits: ui.core.elements, uiRoot(ui), dock)?;
+    let sidebar = addSidebar(edits: ui, dock, saved, platform)?;
+    let pages = elementNew(edits: ui.core.elements, ElementKind.Overlay, 0)?;
+    setDock(edits: ui.core.elements, pages, DockSide.Fill)?;
+    appendChild(edits: ui.core.elements, dock, pages)?;
+
+    let (welcome, welcomeColumn) = addPage(edits: ui, pages)?;
+    let start = addWelcome(edits: ui, welcomeColumn)?;
+    let (detailsPage, detailsColumn) = addPage(edits: ui, pages)?;
+    let details = addDetails(edits: ui, detailsPage, detailsColumn)?;
+    let (editorPage, editorColumn) = addPage(edits: ui, pages)?;
+    let editor = addEditor(edits: ui, editorPage, editorColumn, newConnection())?;
+    let (optionsPage, optionsColumn) = addPage(edits: ui, pages)?;
+    let options = addOptions(edits: ui, optionsPage, optionsColumn)?;
+    let window = MainWindow(saved, settings, sidebar, details, editor, options, welcome, start);
+    if (saved.count() > 0) {
+        window.openSaved(edits: ui, 0)?;
+    } else {
+        window.openLast(edits: ui)?;
+    }
+    return Ok(window);
+}

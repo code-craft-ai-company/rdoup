@@ -1,0 +1,92 @@
+@mode(host.native)
+
+# app.options: the settings page. A choice works at once; there is nothing to save.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Axis);
+from loup.ui.core.element import (NodeId);
+from loup.ui.core.ui import (Ui);
+from loup.ui.theme.roles import (C_TEXT_PRIMARY, C_TEXT_SECONDARY, TY_BODY, TY_CAPTION, TY_TITLE);
+from app.look import (addLine, addText);
+from app.settings import (Appearance, ScreenSize, Settings);
+from app.widgets import (Choice, addCard, addChoice, addStack);
+
+const APPEARANCES: list[Appearance] = [Appearance.System, Appearance.Light, Appearance.Dark];
+const SCREENS: list[ScreenSize] = [ScreenSize.Window, ScreenSize.Hd, ScreenSize.FullHd];
+## The numbers of the buttons in a choice between yes and no.
+const YES: int = 0;
+const NO: int = 1;
+
+pub class Options {
+    pub let page: NodeId;
+    let appearance: Choice;
+    let screen: Choice;
+    let sound: Choice;
+    let clipboard: Choice;
+
+    new(page: NodeId, appearance: Choice, screen: Choice, sound: Choice, clipboard: Choice) {
+        this.page = page;
+        this.appearance = appearance;
+        this.screen = screen;
+        this.sound = sound;
+        this.clipboard = clipboard;
+    }
+
+    ## Shows the settings as they are.
+    pub safe func open(edits ui: Ui, settings: Settings): Result[void, UiError] {
+        for (i in 0..APPEARANCES.len()) {
+            if (APPEARANCES[i] == settings.appearance) {
+                this.appearance.choose(edits: ui, i)?;
+            }
+        }
+        for (i in 0..SCREENS.len()) {
+            if (SCREENS[i] == settings.screen) {
+                this.screen.choose(edits: ui, i)?;
+            }
+        }
+        this.sound.choose(edits: ui, if (settings.sound) { YES } else { NO })?;
+        return this.clipboard.choose(edits: ui, if (settings.clipboard) { YES } else { NO });
+    }
+
+    ## Puts what the user chose in the settings. Answers whether anything changed.
+    pub safe func turn(edits ui: Ui, edits settings: Settings): Result[bool, UiError] {
+        var changed = false;
+        for (choice in [this.appearance, this.screen, this.sound, this.clipboard]) {
+            if (choice.turn(edits: ui)?) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            settings.appearance = APPEARANCES[this.appearance.chosen];
+            settings.screen = SCREENS[this.screen.chosen];
+            settings.sound = this.sound.chosen == YES;
+            settings.clipboard = this.clipboard.chosen == YES;
+        }
+        return Ok(changed);
+    }
+}
+
+## A card with a question, what it means, and its answers.
+safe func addSetting(edits ui: Ui, page: NodeId, name: string, meaning: string,
+        answers: list[string]): Result[Choice, UiError] {
+    let card = addCard(edits: ui.core.elements, page, 12)?;
+    let words = addStack(edits: ui.core.elements, card, Axis.Vertical, 2)?;
+    addLine(edits: ui.core, words, name, TY_BODY, C_TEXT_PRIMARY)?;
+    addText(edits: ui.core, words, meaning, TY_CAPTION, C_TEXT_SECONDARY)?;
+    return addChoice(edits: ui, card, answers);
+}
+
+## Builds the page in `column`; `page` is what holds that.
+pub safe func addOptions(edits ui: Ui, page: NodeId, column: NodeId): Result[Options, UiError] {
+    addLine(edits: ui.core, column, "Settings", TY_TITLE, C_TEXT_PRIMARY)?;
+    let appearance = addSetting(edits: ui, column, "Appearance", "The colours of this window.",
+        ["Like the desktop", "Light", "Dark"])?;
+    let screen = addSetting(edits: ui, column, "Screen size",
+        "How large a screen a Windows computer is asked for. Linux and Mac computers show the one they have.",
+        ["Like the window", "1280 × 720", "1920 × 1080"])?;
+    let sound = addSetting(edits: ui, column, "Sound", "Where a Windows computer's sound is heard.",
+        ["On this computer", "Nowhere"])?;
+    let clipboard = addSetting(edits: ui, column, "Clipboard",
+        "Whether what you copy on one computer can be pasted on the other.", ["Shared", "Separate"])?;
+    return Ok(Options(page, appearance, screen, sound, clipboard));
+}

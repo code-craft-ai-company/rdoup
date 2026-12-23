@@ -1,0 +1,206 @@
+@mode(host.native)
+
+# app.sidebar: the saved connections, on the left of the window.
+#
+# The list is one of Loup UI's item views. It makes elements only for the rows on the screen, and asks its template to
+# fill them, so a long list costs no more than a short one.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Axis, Fixed, Thickness);
+from loup.ui.signal import (CollectionId, SignalStore, collection, collectionReset, collectionSource);
+from loup.ui.backend.contract import (Platform);
+from loup.ui.core.element import (ElementKind, NodeId, appendChild, childAt, elementNew);
+from loup.ui.core.items import (EVENT_ITEM_INVOKED, ITEM_SELECTED);
+from loup.ui.core.layout import (Alignment, DockSide);
+from loup.ui.core.props import (CornerRadius, setBackground, setBorderBrush, setBorderThickness, setCornerRadius,
+    setDock, setHorizontalAlignment, setPadding, setSpacing, setWeight, setWidth);
+from loup.ui.core.ui import (Ui, UiCore);
+from loup.ui.items.select import (itemsSelectNone, itemsSelectOnly, itemsSelected);
+from loup.ui.items.view import (ItemTemplate, ItemsView, itemsNoText, itemsScrollToPending, itemsView);
+from loup.ui.theme.roles import (ButtonKind, ControlState, C_TEXT_PRIMARY, C_TEXT_SECONDARY, G_LIST_ITEM,
+    G_LIST_ITEM_SELECTED, G_NAV_BAR, PART_BG, PART_BORDER, TY_BODY, TY_CAPTION, TY_MONO, groupRole, stateCode);
+from app.look import (PushButton, addButton, addLine, addTrimmed, listOptions);
+from app.saved import (SavedConnections, serviceName);
+from app.widgets import (Badge, addBadge, addEmblem, addStack, setTextIn, showBadge, units);
+
+const WIDTH: int = 280;
+const BADGE: int = 36;
+const NONE: int = -1;
+## A changed list forgets its selection when it is next drawn. For this many turns it is told again.
+const REMINDERS: int = 2;
+
+pub class Sidebar {
+    let saved: SavedConnections;
+    let view: ItemsView;
+    let rows: CollectionId;
+    let invoked: Invoked;
+    pub let add: PushButton;
+    pub let settings: PushButton;
+    ## The number of the connection that was selected when `turn` last looked.
+    var selected: int = NONE;
+    var reminders: int = 0;
+
+    new(saved: SavedConnections, view: ItemsView, rows: CollectionId, invoked: Invoked, add: PushButton,
+            settings: PushButton) {
+        this.saved = saved;
+        this.view = view;
+        this.rows = rows;
+        this.invoked = invoked;
+        this.add = add;
+        this.settings = settings;
+    }
+
+    ## The connection that the user selected since the last call.
+    pub safe modifier func newlySelected(edits ui: Ui): Result[Option[int], UiError] {
+        if (this.reminders > 0) {
+            this.reminders = this.reminders - 1;
+            this.select(edits: ui, if (this.selected == NONE) { None } else { Some(this.selected) })?;
+            return Ok(None);
+        }
+        var now = NONE;
+        for (i in 0..this.saved.count()) {
+            if (itemsSelected(ui.core.stores.items, this.view.row, i)) {
+                now = i;
+            }
+        }
+        let fresh = now != this.selected and now != NONE;
+        this.selected = now;
+        return Ok(if (fresh) { Some(now) } else { None });
+    }
+
+    ## Whether a connection was double-clicked, or Enter was pressed on it, since the last call.
+    pub safe func wasOpened(): bool {
+        let opened = this.invoked.yes;
+        this.invoked.yes = false;
+        return opened;
+    }
+
+    ## Selects a connection, or none.
+    pub safe modifier func select(edits ui: Ui, index: Option[int]): Result[void, UiError] {
+        match index {
+            Some(row) => {
+                itemsSelectOnly(edits: ui.core.stores.items, this.view.row, row)?;
+                this.selected = row;
+            },
+            None => {
+                itemsSelectNone(edits: ui.core.stores.items, this.view.row);
+                this.selected = NONE;
+            },
+        }
+        return Ok(());
+    }
+
+    ## Shows the list anew after a change.
+    pub safe modifier func refresh(edits ui: Ui): Result[void, UiError] {
+        this.reminders = REMINDERS;
+        return collectionReset(edits: ui.signals, this.rows, this.saved.count(), false);
+    }
+
+    ## Brings a new connection into view.
+    pub safe func scrollTo(edits ui: Ui, index: int): Result[void, UiError] {
+        return itemsScrollToPending(edits: ui.core.stores.items, ui.signals, this.view, index);
+    }
+}
+
+## Set by the list's events, which come while a frame is being made.
+class Invoked {
+    pub var yes: bool = false;
+}
+
+## A row of the list, with nothing in it yet: a badge, and beside it a name above a line about the connection.
+safe func makeItem(edits core: UiCore): Result[NodeId, UiError] {
+    let item = elementNew(edits: core.elements, ElementKind.Border, 0)?;
+    setPadding(edits: core.elements, item, Thickness.symmetric(units(10), units(8)))?;
+    setCornerRadius(edits: core.elements, item, CornerRadius.uniform(units(8)))?;
+    let row = addStack(edits: core.elements, item, Axis.Horizontal, 12)?;
+    addBadge(edits: core, row, BADGE)?;
+    let words = addStack(edits: core.elements, row, Axis.Vertical, 1)?;
+    setWeight(edits: core.elements, words, Fixed.one())?;
+    addTrimmed(edits: core, words, "", TY_BODY, C_TEXT_PRIMARY)?;
+    addTrimmed(edits: core, words, "", TY_CAPTION, C_TEXT_SECONDARY)?;
+    return Ok(item);
+}
+
+## The part of a row that is `path` below it, each number choosing one child.
+func partOf(reads core: UiCore, item: NodeId, path: list[int]): NodeId {
+    var node = item;
+    for (index in path) {
+        # `makeItem` made them all
+        node = childAt(core.elements, node, index).unwrap();
+    }
+    return node;
+}
+
+safe func fillItem(edits core: UiCore, saved: SavedConnections, item: NodeId, index: int,
+        state: int): Result[void, UiError] {
+    # the list may ask for a row that a change has just taken away
+    if (index >= saved.count()) {
+        return Ok(());
+    }
+    let connection = saved.at(index);
+    let group = if ((state & ITEM_SELECTED) != 0) { G_LIST_ITEM_SELECTED } else { G_LIST_ITEM };
+    setBackground(edits: core.elements, item, Some(groupRole(group, PART_BG, stateCode(ControlState.Normal))))?;
+    let badge = Badge(box = partOf(core, item, [0, 0]), letter = partOf(core, item, [0, 0, 0]));
+    showBadge(edits: core, badge, connection.name, connection.system)?;
+    setTextIn(edits: core, partOf(core, item, [0, 1, 0]), connection.name)?;
+    let about = i"{$ serviceName(connection.system) $} · {$ connection.computer $}";
+    return setTextIn(edits: core, partOf(core, item, [0, 1, 1]), about);
+}
+
+## Builds the sidebar at the left of `dock`.
+pub safe func addSidebar(edits ui: Ui, dock: NodeId, saved: SavedConnections,
+        platform: Platform): Result[Sidebar, UiError] {
+    let plain = stateCode(ControlState.Normal);
+    let side = elementNew(edits: ui.core.elements, ElementKind.Border, 0)?;
+    setBackground(edits: ui.core.elements, side, Some(groupRole(G_NAV_BAR, PART_BG, plain)))?;
+    setBorderBrush(edits: ui.core.elements, side, Some(groupRole(G_NAV_BAR, PART_BORDER, plain)))?;
+    setBorderThickness(edits: ui.core.elements, side, Thickness.of(Fixed.zero(), Fixed.zero(), units(1),
+        Fixed.zero()))?;
+    setWidth(edits: ui.core.elements, side, Some(units(WIDTH)))?;
+    setDock(edits: ui.core.elements, side, DockSide.Left)?;
+    appendChild(edits: ui.core.elements, dock, side)?;
+    let inside = elementNew(edits: ui.core.elements, ElementKind.Dock, 0)?;
+    setPadding(edits: ui.core.elements, inside, Thickness.uniform(units(16)))?;
+    setSpacing(edits: ui.core.elements, inside, units(12))?;
+    appendChild(edits: ui.core.elements, side, inside)?;
+
+    let top = addStack(edits: ui.core.elements, inside, Axis.Vertical, 18)?;
+    setDock(edits: ui.core.elements, top, DockSide.Top)?;
+    let brand = addStack(edits: ui.core.elements, top, Axis.Horizontal, 12)?;
+    addEmblem(edits: ui.core.elements, brand, BADGE)?;
+    addLine(edits: ui.core, brand, "RDOUP", TY_MONO, C_TEXT_PRIMARY)?;
+    let add = addButton(edits: ui, top, ButtonKind.Primary, "New connection")?;
+    setHorizontalAlignment(edits: ui.core.elements, add.node, Alignment.Stretch)?;
+
+    let settings = addButton(edits: ui, inside, ButtonKind.Standard, "Settings")?;
+    setHorizontalAlignment(edits: ui.core.elements, settings.node, Alignment.Stretch)?;
+    setDock(edits: ui.core.elements, settings.node, DockSide.Bottom)?;
+
+    # the list only counts; the rows read the saved connections themselves
+    let source = collectionSource(0, func(context: int, index: int): string { return ""; });
+    let rows = collection(edits: ui.signals, source, saved.count(), false)?;
+    let invoked = Invoked();
+    let rowTemplate = ItemTemplate(
+        ctx = 0,
+        make = func(edits core: UiCore, edits signals: SignalStore, context: int): Result[NodeId, UiError] {
+            return makeItem(edits: core);
+        },
+        bind = func(edits core: UiCore, edits signals: SignalStore, context: int, item: NodeId, index: int,
+                state: int): Result[void, UiError] {
+            return fillItem(edits: core, saved, item, index, state);
+        },
+        text = itemsNoText
+    );
+    let options = listOptions(platform, func(edits signals: SignalStore, context: int, kind: int, index: int,
+            key: int): void {
+        if (kind == EVENT_ITEM_INVOKED) {
+            safe {
+                invoked.yes = true;
+            }
+        }
+    });
+    let view = itemsView(edits: ui.core, edits: ui.signals, rows, rowTemplate, options)?;
+    setDock(edits: ui.core.elements, view.scroll, DockSide.Fill)?;
+    appendChild(edits: ui.core.elements, inside, view.scroll)?;
+    return Ok(Sidebar(saved, view, rows.id(), invoked, add, settings));
+}

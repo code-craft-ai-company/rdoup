@@ -1,0 +1,147 @@
+@mode(host.native)
+
+# app.editor: the page where a connection is made or changed.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Axis);
+from loup.ui.controls.button import (buttonSetCancel, buttonSetDefault);
+from loup.ui.core.element import (NodeId);
+from loup.ui.core.ui import (Ui);
+from loup.ui.theme.roles import (ButtonKind, C_DANGER, C_TEXT_PRIMARY, C_TEXT_SECONDARY, TY_CAPTION, TY_TITLE);
+from app.look import (Entry, PushButton, addButton, addLine, addText);
+from app.saved import (SavedConnection, System, systemName);
+from app.widgets import (Choice, addCard, addChoice, addLabelled, addStack, asSentence, setTextIn, showWhen);
+
+const SYSTEMS: list[System] = [System.Linux, System.Windows, System.Mac];
+
+pub class Editor {
+    pub let page: NodeId;
+    let title: NodeId;
+    let problem: NodeId;
+    let system: Choice;
+    let name: Entry;
+    let computer: Entry;
+    let user: Entry;
+    let folder: Entry;
+    let save: PushButton;
+    pub let cancel: PushButton;
+    let remove: PushButton;
+    pub let reallyRemove: PushButton;
+    ## The connection as it was, for what the page does not show.
+    var before: SavedConnection;
+
+    new(page: NodeId, title: NodeId, problem: NodeId, system: Choice, name: Entry, computer: Entry, user: Entry,
+            folder: Entry, save: PushButton, cancel: PushButton, remove: PushButton,
+            reallyRemove: PushButton, before: SavedConnection) {
+        this.page = page;
+        this.title = title;
+        this.problem = problem;
+        this.system = system;
+        this.name = name;
+        this.computer = computer;
+        this.user = user;
+        this.folder = folder;
+        this.save = save;
+        this.cancel = cancel;
+        this.remove = remove;
+        this.reallyRemove = reallyRemove;
+        this.before = before;
+    }
+
+    ## Shows a connection to change, or a new one.
+    pub safe modifier func open(edits ui: Ui, connection: SavedConnection, isNew: bool): Result[void, UiError] {
+        this.before = connection;
+        setTextIn(edits: ui.core, this.title, if (isNew) { "New connection" } else { "Edit connection" })?;
+        for (i in 0..SYSTEMS.len()) {
+            if (SYSTEMS[i] == connection.system) {
+                this.system.choose(edits: ui, i)?;
+            }
+        }
+        this.name.write(edits: ui, connection.name)?;
+        this.computer.write(edits: ui, connection.computer)?;
+        this.user.write(edits: ui, connection.user)?;
+        this.folder.write(edits: ui, connection.folder)?;
+        this.complain(edits: ui, "")?;
+        showWhen(edits: ui.core.elements, this.folder.row, connection.system == System.Windows)?;
+        showWhen(edits: ui.core.elements, this.remove.node, not isNew)?;
+        showWhen(edits: ui.core.elements, this.reallyRemove.node, false)?;
+        this.computer.focus(edits: ui);
+        return Ok(());
+    }
+
+    ## Follows what the user does on the page itself. Answers whether the page changed.
+    pub safe modifier func turn(edits ui: Ui): Result[bool, UiError] {
+        if (this.system.turn(edits: ui)?) {
+            let isWindows = SYSTEMS[this.system.chosen] == System.Windows;
+            showWhen(edits: ui.core.elements, this.folder.row, isWindows)?;
+            return Ok(true);
+        }
+        if (this.remove.pressed(edits: ui)) {
+            # another button asks once more
+            showWhen(edits: ui.core.elements, this.remove.node, false)?;
+            showWhen(edits: ui.core.elements, this.reallyRemove.node, true)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    ## Whether the user is done, with the button or with Enter in a field.
+    pub safe func wantsSave(edits ui: Ui): bool {
+        # each of them is asked, so that none tells of an old press later
+        let pressed = this.save.pressed(edits: ui);
+        var entered = false;
+        for (entry in [this.name, this.computer, this.user, this.folder]) {
+            if (entry.entered(edits: ui)) {
+                entered = true;
+            }
+        }
+        return pressed or entered;
+    }
+
+    ## The connection as the page describes it.
+    pub safe func typed(edits ui: Ui): SavedConnection {
+        var connection = this.before;
+        connection.system = SYSTEMS[this.system.chosen];
+        connection.name = this.name.text(edits: ui);
+        connection.computer = this.computer.text(edits: ui);
+        connection.user = this.user.text(edits: ui);
+        let isWindows = connection.system == System.Windows;
+        connection.folder = if (isWindows) { this.folder.text(edits: ui) } else { "" };
+        return connection;
+    }
+
+    ## Says what is wrong with what was typed; an empty sentence takes that back.
+    pub safe func complain(edits ui: Ui, sentence: string): Result[void, UiError] {
+        setTextIn(edits: ui.core, this.problem, asSentence(sentence))?;
+        return showWhen(edits: ui.core.elements, this.problem, sentence.len() > 0);
+    }
+}
+
+## Builds the page in `column`; `page` is what holds that.
+pub safe func addEditor(edits ui: Ui, page: NodeId, column: NodeId, empty: SavedConnection): Result[Editor, UiError] {
+    let title = addLine(edits: ui.core, column, "", TY_TITLE, C_TEXT_PRIMARY)?;
+    let card = addCard(edits: ui.core.elements, column, 16)?;
+    let kinds = addStack(edits: ui.core.elements, card, Axis.Vertical, 6)?;
+    addLine(edits: ui.core, kinds, "The other computer runs", TY_CAPTION, C_TEXT_SECONDARY)?;
+    var captions: list[string] = [];
+    for (system in SYSTEMS) {
+        captions.push(systemName(system));
+    }
+    let system = addChoice(edits: ui, kinds, captions)?;
+    let computer = addLabelled(edits: ui, card, "Computer", "Its name or address, such as office-pc or 10.0.0.7:5901",
+        false)?;
+    let name = addLabelled(edits: ui, card, "Name", "What you call it", false)?;
+    let user = addLabelled(edits: ui, card, "User name", "If the computer asks for one", false)?;
+    let folder = addLabelled(edits: ui, card, "Folder to share", "None, or one that Windows may read and write",
+        false)?;
+    let problem = addText(edits: ui.core, card, "", TY_CAPTION, C_DANGER)?;
+    let buttons = addStack(edits: ui.core.elements, column, Axis.Horizontal, 10)?;
+    let save = addButton(edits: ui, buttons, ButtonKind.Primary, "Save")?;
+    let cancel = addButton(edits: ui, buttons, ButtonKind.Standard, "Cancel")?;
+    let remove = addButton(edits: ui, buttons, ButtonKind.Standard, "Remove")?;
+    let reallyRemove = addButton(edits: ui, buttons, ButtonKind.Destructive, "Remove for good")?;
+    buttonSetDefault(edits: ui.core.elements, save.node, true)?;
+    buttonSetCancel(edits: ui.core.elements, cancel.node, true)?;
+    return Ok(Editor(page, title, problem, system, name, computer, user, folder, save, cancel,
+        remove, reallyRemove, empty));
+}

@@ -11,8 +11,8 @@ from loup.ui.error import (UiError);
 from loup.ui.backend.contract import (Platform);
 from loup.ui.backend.win32.backend import (WinConfig, WinLoop, winAcquire, winBackend, winClose, winCloseSeen, winOpen, winPorts,
     winRun, winRunResult);
-from loup.ui.text.atlas_bundled import (bundledFacePort);
 from app.app import (FRAMES_PER_TURN, Host, openApp);
+from app.letters import (letterPort);
 from files.windows import (windowsFiles);
 from link.windows import (windowsCalls, windowsRandom);
 
@@ -36,7 +36,7 @@ safe func run(address: string): Result[void, UiError] {
         folder = runtime.env("APPDATA").unwrap_or(".") + "/RDOUP"
     );
     unique var state = WinLoop();
-    let app = openApp(edits: state.ui, winPorts(Some(bundledFacePort())), host, address)?;
+    let app = openApp(edits: state.ui, winPorts(Some(letterPort())), host, address)?;
     while (not winCloseSeen()) {
         app.between(edits: state.ui)?;
         state.client = app.client();

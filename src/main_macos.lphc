@@ -11,8 +11,8 @@ from loup.ui.error import (UiError);
 from loup.ui.backend.contract import (Platform);
 from loup.ui.backend.macos.backend import (MacConfig, MacLoop, macAcquire, macBackend, macClose, macCloseSeen, macOpen, macPorts,
     macRun, macRunResult);
-from loup.ui.text.atlas_bundled import (bundledFacePort);
 from app.app import (FRAMES_PER_TURN, Host, openApp);
+from app.letters import (letterPort);
 from files.posix import (posixFiles);
 from link.macos import (macosCalls);
 from link.posix import (posixRandom);
@@ -38,7 +38,7 @@ safe func run(address: string): Result[void, UiError] {
         folder = home + "/Library/Application Support/RDOUP"
     );
     unique var state = MacLoop();
-    let app = openApp(edits: state.ui, macPorts(Some(bundledFacePort())), host, address)?;
+    let app = openApp(edits: state.ui, macPorts(Some(letterPort())), host, address)?;
     while (not macCloseSeen()) {
         app.between(edits: state.ui)?;
         state.client = app.client();

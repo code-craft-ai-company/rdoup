@@ -1,0 +1,105 @@
+@mode(host.scripted)
+
+# The main window without a screen: Loup UI's headless backend stands in for one. Nothing is drawn, so this shows that
+# the window can be built, and which connection it is about.
+
+from io.fs import (exists, removeDir);
+from debug.assert import (expect, expectEq);
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Fixed);
+from loup.ui.backend.contract import (Platform);
+from loup.ui.backend.headless_binding import (headlessPorts, headlessReset);
+from loup.ui.core.ports import (portsWithFaces);
+from loup.ui.core.ui import (Ui);
+from loup.ui.paint.mask import (GlyphSlot, slotTexel);
+from app.details import (Progress);
+from app.letters import (letterPort);
+from app.saved import (SavedConnections, newConnection);
+from app.widgets import (asSentence);
+from app.window import (Request, buildWindow);
+
+const FOLDER: string = "/tmp/rdoup-test-window";
+
+safe func visit(): Result[void, UiError] {
+    headlessReset();
+    unique let ui = Ui();
+    let ports = portsWithFaces(headlessPorts(1), Some(letterPort()));
+    let window = buildWindow(edits: ui, ports, Platform.Headless, FOLDER)?;
+    expectEq(window.chosen(edits: ui).name, "First", "the first one is shown at the start");
+    window.openSaved(edits: ui, 1)?;
+    expectEq(window.chosen(edits: ui).user, "sam", "the user name comes along");
+    expectEq(window.password(edits: ui), "", "the password does not");
+    expect(window.turn(edits: ui)? == Request.Nothing, "nobody pressed anything");
+    window.show(edits: ui, Progress.Busy, "Connecting")?;
+    window.noteUse(edits: ui)?;
+    expect(window.takeChanged(), "there is something to draw");
+    expect(not window.takeChanged(), "and it is told of once");
+
+    var other = newConnection();
+    other.name = "Other";
+    window.openUnsaved(edits: ui, other)?;
+    expectEq(window.chosen(edits: ui).name, "Other", "one that is not saved");
+    return Ok(());
+}
+
+safe func test_window(): void {
+    if (exists(FOLDER)) {
+        removeDir(FOLDER);
+    }
+    let saved = SavedConnections(FOLDER);
+    for (name in ["First", "Second"]) {
+        var connection = newConnection();
+        connection.name = name;
+        connection.computer = "pc";
+        connection.user = "sam";
+        saved.add(connection);
+    }
+    match visit() {
+        Ok(done) => {},
+        Err(problem) => {
+            expect(false, i"{$ problem $}");
+        },
+    }
+    let after = SavedConnections(FOLDER);
+    expectEq(after.count(), 2, "nothing was added");
+    expectEq(after.at(0).used, 0, "the first was not used");
+    expect(after.at(1).used > 0, "the second was");
+    removeDir(FOLDER);
+}
+
+## The ink in a whole letter, as a part of its box in thousandths.
+safe func inkOf(size: int): int {
+    unique let slot = GlyphSlot();
+    let read = letterPort().readGlyph;
+    match read(1, 0, "M".byteAt(0), Fixed.from(size), edits: slot) {
+        Ok(done) => {},
+        Err(problem) => {
+            expect(false, i"{$ problem $}");
+        },
+    }
+    expectEq(slot.width, size / 2, "half as wide as high");
+    expectEq(slot.height, size, "as high as asked");
+    var sum = 0;
+    for (y in 0..slot.height) {
+        for (x in 0..slot.width) {
+            sum = sum + slotTexel(slot, x, y);
+        }
+    }
+    return sum * 1000 / (255 * slot.width * slot.height);
+}
+
+safe func test_letters_keep_their_ink(): void {
+    let original = inkOf(24);
+    expect(original > 100, "there is a letter");
+    for (size in [18, 36, 48]) {
+        let change = inkOf(size) - original;
+        expect(change >= -3 and change <= 3, i"as dark at size {$ size $}");
+    }
+}
+
+func test_sentences_start_with_a_capital(): void {
+    expectEq(asSentence("no computer was found"), "No computer was found", "a small letter");
+    expectEq(asSentence("Disconnected."), "Disconnected.", "a capital stays");
+    expectEq(asSentence(""), "", "nothing");
+    expectEq(asSentence("élan à deux"), "Élan à deux", "a letter of two bytes is one character");
+}

@@ -27,6 +27,9 @@ how a real Loup program is put together.
 You need Loup 1.36 or later and the source tree of the Loup toolchain next to this repository, as `../loup`, for the
 packages `loup.ui` and `loup.crypto`.
 
+Take the source tree from Loup's main branch, of 23 December 2026 (`5d20c855`) or later. With the Loup UI of 1.36.1, RDOUP
+works, but the memory it uses grows fast.
+
 On Linux (a Wayland desktop):
 
 ```bash
@@ -53,10 +56,19 @@ development files of PipeWire 1.4 or later:
 loup build platforms/linux-sound
 ```
 
-The address is optional; the window asks for it. With a connection, Ctrl+Alt+Home disconnects and Ctrl+Alt+End sends
+The window keeps a list of your computers. *New connection* adds one, a click shows it, and *Connect* signs in; a double
+click does too once the password is typed. *Settings* has the colours (light, dark, or like the desktop), the size of a
+Windows screen, sound, and the clipboard. An address after the program's name opens that computer without saving it.
+
+![RDOUP's main window](docs/window.png)
+
+RDOUP keeps the list, the settings and the certificates you trust in text files, in `~/.config/rdoup` on Linux. It never
+keeps a password.
+
+With a connection, Ctrl+Alt+Home disconnects and Ctrl+Alt+End sends
 Ctrl+Alt+Delete. Text copied on one side can be pasted on the other.
 
-To copy files, name a folder in the form before you connect to Windows. The remote computer shows it as a drive called
+To copy files, name a folder to share when you add or edit a Windows connection. The remote computer shows it as a drive called
 RDOUP.
 
 On the computer you connect to, turn on:
@@ -91,7 +103,7 @@ files, because `loup test` runs only those.
 | `src/legacy` | MD4, MD5, SHA-1, DES and RC4. Broken, and required by the two protocols. Not for anything else |
 | `src/link` | Sockets: one module over a table of calls, and a table for each operating system |
 | `src/files` | The files of a shared folder, in the same way |
-| `src/app` | The window: the form, the keyboard, the pointer, the clipboard, the speaker, fitting the remote screen, remembered certificates and licences |
+| `src/app` | The window: the list of connections, its pages and its look, the settings, the keyboard, the pointer, the clipboard, the speaker, fitting the remote screen, remembered certificates and licences |
 | `src/main_*.lphc` | The program for each operating system |
 
 A session (`base.session.RemoteSession`) never touches the network. It is given the bytes that arrived and asked for the

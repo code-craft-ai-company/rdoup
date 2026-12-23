@@ -1,0 +1,69 @@
+@mode(host.native)
+
+# app.letters: the letters in text fields.
+#
+# Everywhere else the letters are outlines, drawn at any size. Loup UI's text fields know only its small picture font,
+# 12 by 24 dots for a character, and ask the window for those pictures. Here they are made smaller or larger, as the
+# field's own size and the screen's resolution want them.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Fixed);
+from loup.ui.core.ports import (FacePort);
+from loup.ui.paint.mask import (CoverageDepth, GlyphSlot, setSlotTexel, slotCoverage);
+from loup.ui.text.atlas import (ATLAS_CELL_H, ATLAS_CELL_W, atlasCellMetrics);
+from loup.ui.text.atlas_bundled import (bundledReadGlyph);
+
+## How far the line that letters stand on is below the top of the picture, in dots.
+const ASCENT: int = 19;
+
+## The picture as Loup UI has it. One is enough, since windows are drawn one letter after the other.
+var picture: GlyphSlot = GlyphSlot();
+
+## How long the part is that two stretches have in common, each given by where it starts and ends.
+func commonPart(start: int, end: int, otherStart: int, otherEnd: int): int {
+    let first = if (start > otherStart) { start } else { otherStart };
+    let last = if (end < otherEnd) { end } else { otherEnd };
+    return if (last > first) { last - first } else { 0 };
+}
+
+## How much ink there is, from 0 to 255, in dot (x, y) of the picture drawn `width` by `height` dots large.
+##
+## Think of both pictures on one grid, so fine that a dot of each is a whole number of its squares: across, a dot of
+## the original is `width` squares wide, and one of the result ATLAS_CELL_W. The ink is the average of what lies below.
+func ink(x: int, y: int, width: int, height: int): int {
+    let left = x * ATLAS_CELL_W;
+    let top = y * ATLAS_CELL_H;
+    var sum = 0;
+    for (row in top / height..(top + ATLAS_CELL_H - 1) / height + 1) {
+        let high = commonPart(top, top + ATLAS_CELL_H, row * height, (row + 1) * height);
+        for (column in left / width..(left + ATLAS_CELL_W - 1) / width + 1) {
+            let wide = commonPart(left, left + ATLAS_CELL_W, column * width, (column + 1) * width);
+            sum = sum + slotCoverage(picture, column, row) * wide * high;
+        }
+    }
+    return sum / (ATLAS_CELL_W * ATLAS_CELL_H);
+}
+
+## Draws a character `size` dots high.
+safe func readLetter(context: int, face: int, glyph: int, size: Fixed, edits into: GlyphSlot): Result[void, UiError] {
+    bundledReadGlyph(context, face, glyph, Fixed.from(ATLAS_CELL_H), edits: picture)?;
+    let width = size.mulDiv(ATLAS_CELL_W, ATLAS_CELL_H).ceil();
+    let height = size.ceil();
+    into.width = width;
+    into.height = height;
+    into.depth = CoverageDepth.A8;
+    into.texelScale = 1;
+    into.bearingX = 0;
+    into.bearingY = 0 - size.mulDiv(ASCENT, ATLAS_CELL_H).ceil();
+    for (y in 0..height) {
+        for (x in 0..width) {
+            setSlotTexel(edits: into, x, y, ink(x, y, width, height));
+        }
+    }
+    return Ok(());
+}
+
+## Where a window gets the letters of its text fields.
+pub func letterPort(): FacePort {
+    return FacePort(readGlyph = readLetter, cellMetrics = atlasCellMetrics);
+}

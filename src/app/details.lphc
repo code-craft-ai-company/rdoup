@@ -1,0 +1,167 @@
+@mode(host.native)
+
+# app.details: the page of one connection: what is known of it, and signing in to it.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Axis, Fixed);
+from loup.ui.controls.button import (buttonSetCancel, buttonSetDefault, buttonSetEnabled);
+from loup.ui.controls.text import (textSetColor);
+from loup.ui.core.element import (NodeId);
+from loup.ui.core.props import (setWeight, setWidth);
+from loup.ui.core.ui import (Ui);
+from loup.ui.theme.roles import (ButtonKind, C_DANGER, C_TEXT_PRIMARY, C_TEXT_SECONDARY, TY_BODY, TY_CAPTION, TY_MONO,
+    TY_TITLE);
+from app.look import (Entry, PushButton, addButton, addLine, addText, addTrimmed);
+from app.saved import (SavedConnection, System, serviceName, systemName, usedWhen);
+from app.widgets import (Badge, addBadge, addCard, addLabelled, addStack, asSentence, setTextIn, showBadge, showWhen,
+    spaceAbove, units);
+
+const BADGE: int = 64;
+const CAPTIONS: int = 130;
+
+## How connecting is going.
+pub enum Progress {
+    ## Nothing is going on.
+    Idle,
+    ## A connection is being made.
+    Busy,
+    ## The user must decide about a certificate.
+    Asking,
+    ## The last connection ended with a problem.
+    Failed,
+}
+
+## The parts of the page that change.
+struct Parts {
+    page: NodeId;
+    badge: Badge;
+    name: NodeId;
+    kind: NodeId;
+    computer: NodeId;
+    folderRow: NodeId;
+    folder: NodeId;
+    used: NodeId;
+    status: NodeId;
+}
+
+pub class Details {
+    let parts: Parts;
+    pub let user: Entry;
+    pub let password: Entry;
+    pub let connect: PushButton;
+    pub let trust: PushButton;
+    pub let cancel: PushButton;
+    pub let edit: PushButton;
+    ## Shown in place of `edit` for a connection that is not saved.
+    pub let save: PushButton;
+    pub var progress: Progress = Progress.Idle;
+
+    new(parts: Parts, user: Entry, password: Entry, connect: PushButton, trust: PushButton, cancel: PushButton,
+            edit: PushButton, save: PushButton) {
+        this.parts = parts;
+        this.user = user;
+        this.password = password;
+        this.connect = connect;
+        this.trust = trust;
+        this.cancel = cancel;
+        this.edit = edit;
+        this.save = save;
+    }
+
+    pub func page(): NodeId {
+        return this.parts.page;
+    }
+
+    ## Shows a connection, with an empty password. `now` is in seconds since 1970.
+    pub safe modifier func open(edits ui: Ui, connection: SavedConnection, isSaved: bool,
+            now: int): Result[void, UiError] {
+        this.describe(edits: ui, connection, isSaved, now)?;
+        this.user.write(edits: ui, connection.user)?;
+        this.password.write(edits: ui, "")?;
+        return this.show(edits: ui, Progress.Idle, "");
+    }
+
+    ## Shows what is known of a connection, and leaves what was typed alone.
+    pub safe func describe(edits ui: Ui, connection: SavedConnection, isSaved: bool,
+            now: int): Result[void, UiError] {
+        showBadge(edits: ui.core, this.parts.badge, connection.name, connection.system)?;
+        setTextIn(edits: ui.core, this.parts.name, connection.name)?;
+        let kind = i"{$ systemName(connection.system) $} · {$ serviceName(connection.system) $}";
+        setTextIn(edits: ui.core, this.parts.kind, kind)?;
+        setTextIn(edits: ui.core, this.parts.computer, connection.computer)?;
+        setTextIn(edits: ui.core, this.parts.folder, connection.folder)?;
+        setTextIn(edits: ui.core, this.parts.used, usedWhen(connection.used, now))?;
+        let hasFolder = connection.system == System.Windows and connection.folder.len() > 0;
+        showWhen(edits: ui.core.elements, this.parts.folderRow, hasFolder)?;
+        showWhen(edits: ui.core.elements, this.edit.node, isSaved)?;
+        return showWhen(edits: ui.core.elements, this.save.node, not isSaved);
+    }
+
+    ## Shows how connecting is going: a sentence, and the buttons that go with it.
+    pub safe modifier func show(edits ui: Ui, progress: Progress, sentence: string): Result[void, UiError] {
+        this.progress = progress;
+        let asking = progress == Progress.Asking;
+        let busy = asking or progress == Progress.Busy;
+        let colour = match progress {
+            Progress.Failed => C_DANGER,
+            Progress.Asking => C_TEXT_PRIMARY,
+            _ => C_TEXT_SECONDARY,
+        };
+        setTextIn(edits: ui.core, this.parts.status, asSentence(sentence))?;
+        textSetColor(edits: ui.core.elements, this.parts.status, Some(colour))?;
+        showWhen(edits: ui.core.elements, this.parts.status, sentence.len() > 0)?;
+        buttonSetEnabled(edits: ui, this.connect.node, not busy)?;
+        showWhen(edits: ui.core.elements, this.connect.node, not asking)?;
+        showWhen(edits: ui.core.elements, this.trust.node, asking)?;
+        return showWhen(edits: ui.core.elements, this.cancel.node, busy);
+    }
+}
+
+## A caption with a value to its right. Answers the row and the value.
+safe func addFact(edits ui: Ui, parent: NodeId, caption: string): Result[tuple[NodeId, NodeId], UiError] {
+    let row = addStack(edits: ui.core.elements, parent, Axis.Horizontal, 8)?;
+    let label = addLine(edits: ui.core, row, caption, TY_BODY, C_TEXT_SECONDARY)?;
+    setWidth(edits: ui.core.elements, label, Some(units(CAPTIONS)))?;
+    let value = addTrimmed(edits: ui.core, row, "", TY_BODY, C_TEXT_PRIMARY)?;
+    setWeight(edits: ui.core.elements, value, Fixed.one())?;
+    return Ok((row, value));
+}
+
+## Builds the page in `column`; `page` is what holds that.
+pub safe func addDetails(edits ui: Ui, page: NodeId, column: NodeId): Result[Details, UiError] {
+    let head = addStack(edits: ui.core.elements, column, Axis.Horizontal, 18)?;
+    let badge = addBadge(edits: ui.core, head, BADGE)?;
+    let title = addStack(edits: ui.core.elements, head, Axis.Vertical, 2)?;
+    setWeight(edits: ui.core.elements, title, Fixed.one())?;
+    let name = addTrimmed(edits: ui.core, title, "", TY_TITLE, C_TEXT_PRIMARY)?;
+    let kind = addTrimmed(edits: ui.core, title, "", TY_BODY, C_TEXT_SECONDARY)?;
+    let edit = addButton(edits: ui, head, ButtonKind.Standard, "Edit")?;
+    let save = addButton(edits: ui, head, ButtonKind.Standard, "Save")?;
+
+    let facts = addCard(edits: ui.core.elements, column, 12)?;
+    let (computerRow, computer) = addFact(edits: ui, facts, "Computer")?;
+    let (folderRow, folder) = addFact(edits: ui, facts, "Shared folder")?;
+    let (usedRow, used) = addFact(edits: ui, facts, "Last used")?;
+
+    let signIn = addCard(edits: ui.core.elements, column, 16)?;
+    addLine(edits: ui.core, signIn, "Sign in", TY_MONO, C_TEXT_PRIMARY)?;
+    let fields = addStack(edits: ui.core.elements, signIn, Axis.Horizontal, 16)?;
+    let user = addLabelled(edits: ui, fields, "User name", "If the computer asks", false)?;
+    let password = addLabelled(edits: ui, fields, "Password", "Never saved", true)?;
+    setWeight(edits: ui.core.elements, user.row, Fixed.one())?;
+    setWeight(edits: ui.core.elements, password.row, Fixed.one())?;
+    let status = addText(edits: ui.core, signIn, "", TY_BODY, C_TEXT_SECONDARY)?;
+    let buttons = addStack(edits: ui.core.elements, signIn, Axis.Horizontal, 10)?;
+    let connect = addButton(edits: ui, buttons, ButtonKind.Primary, "Connect")?;
+    let trust = addButton(edits: ui, buttons, ButtonKind.Primary, "Trust this computer")?;
+    let cancel = addButton(edits: ui, buttons, ButtonKind.Standard, "Cancel")?;
+    buttonSetDefault(edits: ui.core.elements, connect.node, true)?;
+    buttonSetCancel(edits: ui.core.elements, cancel.node, true)?;
+
+    let keys = "While connected, Ctrl+Alt+Home brings you back here, and Ctrl+Alt+End sends Ctrl+Alt+Delete.";
+    let note = addText(edits: ui.core, column, keys, TY_CAPTION, C_TEXT_SECONDARY)?;
+    spaceAbove(edits: ui.core.elements, note, 4)?;
+    let parts = Parts(page = page, badge = badge, name = name, kind = kind, computer = computer,
+        folderRow = folderRow, folder = folder, used = used, status = status);
+    return Ok(Details(parts, user, password, connect, trust, cancel, edit, save));
+}

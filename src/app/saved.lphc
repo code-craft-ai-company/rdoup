@@ -1,0 +1,216 @@
+@mode(host.native)
+
+# app.saved: the connections that the user has saved, kept in a file. Passwords are not: RDOUP asks for them.
+
+from app.address import (Address, Protocol, parseAddress);
+from app.entries import (entryLine, readEntries, writeEntries);
+
+const FILE: string = "connections.txt";
+const VNC_PORT: int = 5900;
+const RDP_PORT: int = 3389;
+const MINUTE: int = 60;
+const HOUR: int = 3600;
+const DAY: int = 86400;
+
+## The system on the other computer, which decides how RDOUP speaks to it.
+pub enum System {
+    Linux,
+    Windows,
+    Mac,
+}
+
+pub func systemName(system: System): string {
+    return match system {
+        System.Linux => "Linux",
+        System.Windows => "Windows",
+        System.Mac => "Mac",
+    };
+}
+
+## What the way of connecting is called on that system.
+pub func serviceName(system: System): string {
+    return match system {
+        System.Linux => "VNC",
+        System.Windows => "Remote Desktop",
+        System.Mac => "Screen Sharing",
+    };
+}
+
+pub struct SavedConnection {
+    pub var name: string;
+    pub var system: System;
+    ## The computer's name or address, with a port if it is not the usual one.
+    pub var computer: string;
+    ## Who signs in there, with a Windows domain before a backslash. Empty when the computer does not ask.
+    pub var user: string;
+    ## The folder of this computer that the other one may use, or empty.
+    pub var folder: string;
+    ## When it was last used, in seconds since 1970; 0 for never.
+    pub var used: int;
+
+    ## The address that `parseAddress` reads.
+    pub func address(): string {
+        let service = match this.system {
+            System.Windows => "rdp://",
+            _ => "vnc://",
+        };
+        return service + this.computer;
+    }
+}
+
+pub func newConnection(): SavedConnection {
+    return SavedConnection(name = "", system = System.Linux, computer = "", user = "", folder = "", used = 0);
+}
+
+func shortPlace(address: Address): string {
+    let host = if (address.host.contains(":")) { i"[{$ address.host $}]" } else { address.host };
+    let usual = match address.protocol {
+        Protocol.Vnc => VNC_PORT,
+        Protocol.Rdp => RDP_PORT,
+    };
+    return if (address.port == usual) { host } else { i"{$ host $}:{$ address.port $}" };
+}
+
+## A connection as it is saved. The user may type a whole address, such as rdp://sam@office-pc, where only the computer
+## is asked for: its parts go where they belong. The error is a sentence for the user.
+pub func tidied(typed: SavedConnection): Result[SavedConnection, string] {
+    var tidy = typed;
+    let whole = typed.computer.contains("://");
+    let address = parseAddress(if (whole) { typed.computer } else { typed.address() })?;
+    match address.protocol {
+        Protocol.Rdp => {
+            tidy.system = System.Windows;
+        },
+        Protocol.Vnc => {
+            if (typed.system == System.Windows) {
+                tidy.system = System.Linux;
+            }
+        },
+    }
+    tidy.computer = shortPlace(address);
+    tidy.user = typed.user.trim();
+    if (tidy.user.len() == 0 and address.user.len() > 0) {
+        tidy.user = if (address.domain.len() > 0) { address.domain + "\\" + address.user } else { address.user };
+    }
+    tidy.name = typed.name.trim();
+    if (tidy.name.len() == 0) {
+        tidy.name = address.host;
+    }
+    tidy.folder = typed.folder.trim();
+    return Ok(tidy);
+}
+
+## The connection that an address on the command line means.
+pub func connectionTo(typed: string): Result[SavedConnection, string] {
+    var connection = newConnection();
+    connection.computer = typed;
+    let address = parseAddress(typed)?;
+    if (address.protocol == Protocol.Rdp) {
+        connection.system = System.Windows;
+    }
+    return tidied(connection);
+}
+
+## How long before `now` a connection was used, in words.
+pub func usedWhen(used: int, now: int): string {
+    if (used == 0) {
+        return "Never";
+    }
+    let passed = now - used;
+    if (passed < MINUTE) {
+        return "Just now";
+    }
+    if (passed < HOUR) {
+        return counted(passed / MINUTE, "minute");
+    }
+    if (passed < DAY) {
+        return counted(passed / HOUR, "hour");
+    }
+    return counted(passed / DAY, "day");
+}
+
+func counted(count: int, unit: string): string {
+    return if (count == 1) { i"1 {$ unit $} ago" } else { i"{$ count $} {$ unit $}s ago" };
+}
+
+pub class SavedConnections {
+    let folder: string;
+    var all: list[SavedConnection] = [];
+
+    ## The connections kept in `folder`.
+    new(folder: string) {
+        this.folder = folder;
+        for (entry in readEntries(folder + "/" + FILE)) {
+            var connection = newConnection();
+            connection.computer = entry.get("computer").unwrap_or("");
+            connection.name = entry.get("name").unwrap_or(connection.computer);
+            for (system in [System.Windows, System.Mac]) {
+                if (entry.get("system") == Some(systemName(system))) {
+                    connection.system = system;
+                }
+            }
+            connection.user = entry.get("user").unwrap_or("");
+            connection.folder = entry.get("folder").unwrap_or("");
+            connection.used = wholeNumber(entry.get("used").unwrap_or("0"));
+            if (connection.computer.len() > 0) {
+                this.all.push(connection);
+            }
+        }
+    }
+
+    pub func count(): int {
+        return this.all.len();
+    }
+
+    pub func at(index: int): SavedConnection {
+        return this.all[index];
+    }
+
+    ## Each of these three changes the file too, and answers whether that worked.
+    pub modifier func add(connection: SavedConnection): bool {
+        this.all.push(connection);
+        return this.keep();
+    }
+
+    pub modifier func change(index: int, connection: SavedConnection): bool {
+        this.all[index] = connection;
+        return this.keep();
+    }
+
+    pub modifier func remove(index: int): bool {
+        var rest: list[SavedConnection] = [];
+        for (i in 0..this.all.len()) {
+            if (i != index) {
+                rest.push(this.all[i]);
+            }
+        }
+        this.all = rest;
+        return this.keep();
+    }
+
+    func keep(): bool {
+        var text = "# RDOUP's saved connections. Passwords are never kept.\n";
+        for (connection in this.all) {
+            text = text + "\n" + entryLine("name", connection.name)
+                + entryLine("system", systemName(connection.system))
+                + entryLine("computer", connection.computer)
+                + entryLine("user", connection.user)
+                + entryLine("folder", connection.folder)
+                + entryLine("used", i"{$ connection.used $}");
+        }
+        return writeEntries(this.folder, FILE, text);
+    }
+}
+
+## The number that `text` is, or 0.
+func wholeNumber(text: string): int {
+    var number = 0;
+    for (i in 0..text.len()) {
+        let digit = text.byteAt(i) - 48;
+        if (digit < 0 or digit > 9 or i > 17) {
+            return 0;
+        }
+        number = number * 10 + digit;
+    }
+    return number;
+}

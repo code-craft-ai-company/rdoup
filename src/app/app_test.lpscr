@@ -8,6 +8,8 @@ from loup.ui.backend.contract import (KEY_ENTER, KEY_CTRL, KEY_SHIFT, KEY_UNIDEN
 from app.address import (parseAddress, Protocol);
 from app.keys import (Keyboard);
 from app.pointer import (DrawnPointer);
+from app.saved import (SavedConnections, System, connectionTo, newConnection, tidied, usedWhen);
+from app.settings import (Appearance, ScreenSize, Settings);
 from app.trust import (KnownComputers, Standing);
 from app.viewport import (fit, toRemote, toWindow, windowRow);
 from base.cursor import (Cursor, CursorPicture, INVERT);
@@ -231,4 +233,102 @@ func standingName(standing: Standing): string {
         Standing.New => "new",
         Standing.Changed => "changed",
     };
+}
+
+safe func test_settings_are_kept(): void {
+    let folder = "/tmp/rdoup-test-settings";
+    let settings = Settings(folder);
+    expect(settings.sound, "sound is on at first");
+    settings.sound = false;
+    settings.appearance = Appearance.Dark;
+    settings.screen = ScreenSize.FullHd;
+    expect(settings.keep(), "kept");
+    let again = Settings(folder);
+    expect(not again.sound, "sound stays off");
+    expect(again.clipboard, "the clipboard is as it was");
+    expect(again.appearance == Appearance.Dark, "dark");
+    expect(again.screen == ScreenSize.FullHd, "the screen size");
+    removeDir(folder);
+}
+
+safe func test_connections_are_kept(): void {
+    let folder = "/tmp/rdoup-test-connections";
+    let saved = SavedConnections(folder);
+    expectEq(saved.count(), 0, "none at first");
+    var office = newConnection();
+    office.name = "Office = work";
+    office.system = System.Windows;
+    office.computer = "office-pc";
+    office.user = "FIRM\\sam";
+    office.used = 1700000000;
+    expect(saved.add(office), "added");
+    var studio = newConnection();
+    studio.name = "Studio";
+    studio.computer = "studio.local";
+    expect(saved.add(studio), "added");
+    studio.folder = "~/Shared";
+    expect(saved.change(1, studio), "changed");
+
+    let again = SavedConnections(folder);
+    expectEq(again.count(), 2, "two");
+    expectEq(again.at(0).name, "Office = work", "the name may hold a sign");
+    expectEq(again.at(0).user, "FIRM\\sam", "a domain");
+    expectEq(again.at(0).used, 1700000000, "when");
+    expect(again.at(0).system == System.Windows, "Windows");
+    expectEq(again.at(1).folder, "~/Shared", "the folder");
+    expect(again.remove(0), "removed");
+    expectEq(SavedConnections(folder).at(0).name, "Studio", "the other one is left");
+    removeDir(folder);
+}
+
+safe func test_typed_address_is_tidied(): void {
+    var typed = newConnection();
+    typed.computer = "rdp://FIRM\\sam@office-pc:3390/";
+    match tidied(typed) {
+        Ok(tidy) => {
+            expect(tidy.system == System.Windows, "rdp:// is Windows");
+            expectEq(tidy.computer, "office-pc:3390", "the computer with its port");
+            expectEq(tidy.user, "FIRM\\sam", "who signs in");
+            expectEq(tidy.name, "office-pc", "named after the computer");
+            expectEq(tidy.address(), "rdp://office-pc:3390", "and back");
+        },
+        Err(problem) => {
+            expect(false, problem);
+        },
+    }
+    typed.system = System.Mac;
+    typed.computer = "[fe80::1]:5900";
+    match tidied(typed) {
+        Ok(tidy) => {
+            expect(tidy.system == System.Mac, "Mac stays Mac");
+            expectEq(tidy.computer, "[fe80::1]", "the usual port goes");
+        },
+        Err(problem) => {
+            expect(false, problem);
+        },
+    }
+    typed.computer = "";
+    expect(tidied(typed).is_err(), "a computer is needed");
+}
+
+safe func test_time_passed_in_words(): void {
+    expectEq(usedWhen(0, 5000000), "Never", "never");
+    expectEq(usedWhen(5000000 - 5, 5000000), "Just now", "now");
+    expectEq(usedWhen(5000000 - 60, 5000000), "1 minute ago", "one minute");
+    expectEq(usedWhen(5000000 - 7200, 5000000), "2 hours ago", "hours");
+    expectEq(usedWhen(5000000 - 86400 * 3, 5000000), "3 days ago", "days");
+}
+
+func named(typed: string): string {
+    return match connectionTo(typed) {
+        Ok(connection) => i"{$ connection.address() $} [{$ connection.user $}]",
+        Err(problem) => "error",
+    };
+}
+
+func test_connection_from_address(): void {
+    expectEq(named("pc:3389"), "rdp://pc []", "the port says Remote Desktop");
+    expectEq(named("rdp://FIRM\\sam@pc"), "rdp://pc [FIRM\\sam]", "with a domain");
+    expectEq(named("alex@lab:2"), "vnc://lab:5902 [alex]", "a display");
+    expectEq(named("ssh://pc"), "error", "another service");
 }

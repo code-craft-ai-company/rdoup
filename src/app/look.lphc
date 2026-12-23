@@ -1,0 +1,260 @@
+@mode(host.native)
+
+# app.look: RDOUP's colours, sizes and letters, and the few controls everything else is made of.
+#
+# A Loup UI theme is text. A row holds definitions, `name=value` or `name=light|dark|high contrast`, first the plain
+# colours, then the roles that colours play, such as `text.secondary`. The rows for the parts of controls come from
+# Loup UI's own theme: they name roles only, so they follow the colours here.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Affine, Axis, Fixed, Thickness);
+from loup.ui.signal import (SignalStore);
+from loup.ui.text_host import (sourceOf, textString);
+from loup.ui.backend.contract import (Platform);
+from loup.ui.controls.button import (ButtonContent, buttonContentOf, buttonInvokes, buttonNew);
+from loup.ui.controls.host import (controlsUseTheme);
+from loup.ui.controls.ids import (CUSTOM_TEXT);
+from loup.ui.controls.text import (textMake, textPaint, textSetColor, textSetLayout);
+from loup.ui.controls.textfield import (TextField, textFieldNew, textFieldOptions, textFieldSetPlaceholder,
+    textFieldSetText);
+from loup.ui.controls.textfield_ops import (TextFieldStyle, textFieldStyle);
+from loup.ui.core.element import (ElementStore, NodeId, appendChild);
+from loup.ui.core.focus import (focusDefer);
+from loup.ui.core.layout import (Alignment);
+from loup.ui.core.props import (CornerRadius, setCornerRadius, setHorizontalAlignment, setLayoutTransform,
+    setVerticalAlignment);
+from loup.ui.core.ui import (Ui, UiCore);
+from loup.ui.items.layout import (ExtentMode, linearLayout);
+from loup.ui.items.select import (SelectionMode);
+from loup.ui.items.view import (ItemsOptions, itemsOptions);
+from loup.ui.paint.list import (FragmentStore);
+from loup.ui.paint.scene import (PaintBox, scenePainter);
+from loup.ui.platform.defaults import (platformRows);
+from loup.ui.text.dejavu_data import (bundledFaceChunks);
+from loup.ui.text.para import (TextTrimming);
+from loup.ui.text.ttf_face import (faceLoadChunks);
+from loup.ui.theme.build import (Theme, ThemeBuilder, ThemeSource, VARIANT_DARK, VARIANT_LIGHT, VARIANT_SYSTEM,
+    themeBuild);
+from loup.ui.theme.default import (componentRow);
+from loup.ui.theme.roles import (ButtonKind);
+from app.settings import (Appearance);
+
+## Sizes are the same in every variant, so controls are made with this one's.
+const SIZES: int = VARIANT_LIGHT;
+const ROW_GAP: int = 2;
+const FIELD_LETTERS: int = 24;
+const FIELD_PART: int = 3;
+const FIELD_WHOLE: int = 4;
+
+const OWN_ROWS: list[string] = [
+    "white=#FFFFFF;black=#000000;clear=#00000000",
+    "ink=#1B2130|#EEF1F7|#FFFFFF;ink.soft=#5B6579|#A3ADC2|#FFFFFF;ink.faint=#A9B1C1|#5D677B|#A0A0A0",
+    "paper=#F3F5FA|#12151C|#000000;card=#FFFFFF|#1C212B|#000000",
+    "line=#DCE1EB|#2D3442|#FFFFFF;line.strong=#A9B3C6|#56617A|#FFFFFF",
+    "blue=#2F66EE|#3F73F2|#FFD700;blue.hover=#2457D6|#5583F5|#FFE34D;blue.pressed=#1C47B4|#2F62DE|#FFFFFF",
+    "chosen=#DFE8FE|#26375F|#FFD700;on.blue=#FFFFFF|#FFFFFF|#000000;red=#CE2F3C|#F2707A|#FF6B6B",
+    # the names that Loup UI's component rows expect
+    "tint.hover=#EDF0F7|#28303D|#18181B;tint.pressed=#DFE4EF|#333C4C|#27272A;tint.mute=#E3E7F0|#2A303C|#27272A",
+    "danger.hover=#B02530|#F58A92|#FFE34D;danger.pressed=#8E1C26|#D95560|#FFFFFF;onDanger=#FFFFFF|#2A0A0D|#000000",
+    # Loup UI has nine colours for groups of tabs. RDOUP has no tabs, and paints the badges of connections with three
+    "tg.blue=#2F66EE|#3F73F2|#000000;tg.green=#17845A|#1D8F63|#000000;tg.purple=#7C4FE0|#8559E8|#000000",
+    "tg.grey=#5B6579;tg.red=#CE2F3C;tg.yellow=#8A6A00;tg.pink=#B83280;tg.cyan=#0E7490;tg.orange=#B45309",
+    # what the colours are for
+    "surface.base=paper;surface.raised=card;surface.overlay=card",
+    "text.primary=ink;text.secondary=ink.soft;text.disabled=ink.faint;text.onAccent=on.blue",
+    "accent=blue;accent.hover=blue.hover;accent.pressed=blue.pressed;focus.ring=blue;danger=red",
+    "border.default=line;border.strong=line.strong;selection.bg=chosen;selection.fg=ink|ink|black",
+    "scrim=#66000000;icon.primary=ink.soft;caret=ink",
+    # sizes, in units of 1/96 inch
+    "control.minHeight=36;control.cornerRadius=8;control.padding=16,8;border.width=1",
+    "focus.ringWidth=2;focus.ringOffset=1;icon.size=16",
+    "space.1=4;space.2=8;space.3=12;space.4=16;space.5=24;space.6=32",
+    "textField.minHeight=38;textField.padding=12,9;caret.width=1;list.itemSpacing=2;scrollbar.thickness=10",
+    "tabs.headerMinWidth=48;tabs.headerMaxWidth=240;tabs.indicatorThickness=2;tabs.headerPadding=12,4",
+    "popup.offset=4;expander.headerPadding=4;dnd.autoScrollBand=24;scrollbar.thumbMin=24",
+    # face1 is the letter shapes that `loadLook` loads: name, size, height of a line, weight
+    "body=face1:14:20:400;label=face1:14:20:400;caption=face1:12:17:400;title=face1:24:32:400;mono=face1:16:22:400",
+    "motion.short=100;motion.medium=200;motion.long=300;motion.crossFadeCap=150",
+    "motion.easeStandard=ease;motion.reducibleSet=all",
+    "typing.coalesceMs=1000;tooltip.delayMs=500;typeAhead.windowMs=1000",
+];
+
+var look: Theme = Theme();
+## How many rows Loup UI's own theme has for the parts of controls. Each version may have more than the last.
+var componentRows: int = 0;
+
+func lookRow(index: int): string {
+    if (index < componentRows) {
+        return componentRow(index);
+    }
+    let own = index - componentRows;
+    return if (own < OWN_ROWS.len()) { OWN_ROWS[own] } else { "" };
+}
+
+## Loads the letters and builds the theme. It comes before every other function here.
+pub safe func loadLook(edits ui: Ui, platform: Platform): Result[void, UiError] {
+    faceLoadChunks(edits: ui, bundledFaceChunks())?;
+    componentRows = 0;
+    while (componentRow(componentRows).len() > 0) {
+        componentRows = componentRows + 1;
+    }
+    unique let builder = ThemeBuilder();
+    return themeBuild(edits: look, edits: builder, ThemeSource(rows = lookRow, platform = platformRows(platform)));
+}
+
+## Paints a text with Loup UI's painter, which in version 1.36 breaks lines at the width that it is given in dots, as if
+## that were in units. They differ on a screen with small dots, where a long text would leave its place. The half unit
+## makes up for places being whole dots.
+safe func paintText(reads elements: ElementStore, node: NodeId, place: PaintBox,
+        edits fragments: FragmentStore): Result[void, UiError] {
+    let width = place.w / place.sx + Fixed.from(1).divInt(2);
+    return textPaint(elements, node, PaintBox(w = width, h = place.h, sx = place.sx, sy = place.sy), edits: fragments);
+}
+
+## Paints everything light or dark.
+pub safe func useAppearance(edits ui: Ui, appearance: Appearance): Result[void, UiError] {
+    let variant = match appearance {
+        Appearance.System => VARIANT_SYSTEM,
+        Appearance.Light => VARIANT_LIGHT,
+        Appearance.Dark => VARIANT_DARK,
+    };
+    controlsUseTheme(edits: ui, look, variant)?;
+    return scenePainter(edits: ui.core.scene, CUSTOM_TEXT, paintText);
+}
+
+## A piece of text: `letters` is one of the theme's TY_ sizes, `colour` one of its C_ roles. Long text goes on on the
+## next line. It takes the UiCore, not the Ui, because the rows of a list have no more.
+pub safe func addText(edits core: UiCore, parent: NodeId, text: string, letters: int,
+        colour: int): Result[NodeId, UiError] {
+    let node = textMake(edits: core, look, SIZES, parent, sourceOf(text), letters)?;
+    textSetColor(edits: core.elements, node, Some(colour))?;
+    textSetLayout(edits: core.elements, node, true, TextTrimming.NoTrimming, 0)?;
+    setHorizontalAlignment(edits: core.elements, node, Alignment.Stretch)?;
+    return Ok(node);
+}
+
+## A piece of text on a single line, never cut short.
+pub safe func addLine(edits core: UiCore, parent: NodeId, text: string, letters: int,
+        colour: int): Result[NodeId, UiError] {
+    let node = addText(edits: core, parent, text, letters, colour)?;
+    # a text that is just as wide as its place would sometimes be cut short: places are whole dots, text is not
+    textSetLayout(edits: core.elements, node, false, TextTrimming.NoTrimming, 1)?;
+    setHorizontalAlignment(edits: core.elements, node, Alignment.Start)?;
+    setVerticalAlignment(edits: core.elements, node, Alignment.Center)?;
+    return Ok(node);
+}
+
+## A line for what the user typed, which fills its place and ends in "…" where it is too long for it.
+pub safe func addTrimmed(edits core: UiCore, parent: NodeId, text: string, letters: int,
+        colour: int): Result[NodeId, UiError] {
+    let node = addLine(edits: core, parent, text, letters, colour)?;
+    textSetLayout(edits: core.elements, node, false, TextTrimming.Ellipsis, 1)?;
+    setHorizontalAlignment(edits: core.elements, node, Alignment.Stretch)?;
+    return Ok(node);
+}
+
+## A button, which remembers the presses that it has told of.
+pub class PushButton {
+    pub let node: NodeId;
+    var told: int = 0;
+
+    new(node: NodeId) {
+        this.node = node;
+    }
+
+    ## Whether it was pressed since the last call. Loup UI counts the presses.
+    pub safe modifier func pressed(edits ui: Ui): bool {
+        let count = buttonInvokes(edits: ui.signals, ui.core.elements, this.node);
+        let fresh = count > this.told;
+        this.told = count;
+        return fresh;
+    }
+}
+
+pub safe func addButton(edits ui: Ui, parent: NodeId, kind: ButtonKind, caption: string): Result[PushButton, UiError] {
+    let content = ButtonContent.Text(sourceOf(caption));
+    let node = buttonNew(edits: ui, look, SIZES, parent, kind, content, None, None)?;
+    match buttonContentOf(ui.core.elements, node.index) {
+        Some(text) => {
+            textSetLayout(edits: ui.core.elements, text, false, TextTrimming.NoTrimming, 1)?;
+            setHorizontalAlignment(edits: ui.core.elements, text, Alignment.Center)?;
+            setVerticalAlignment(edits: ui.core.elements, text, Alignment.Center)?;
+        },
+        None => {},
+    }
+    setVerticalAlignment(edits: ui.core.elements, node, Alignment.Center)?;
+    return Ok(PushButton(node));
+}
+
+## A field to type in.
+pub class Entry {
+    pub let field: TextField;
+    ## The element that the field was put in.
+    pub let row: NodeId;
+    var told: int = 0;
+
+    new(field: TextField, row: NodeId) {
+        this.field = field;
+        this.row = row;
+    }
+
+    ## Whether Enter was pressed in it since the last call.
+    pub safe modifier func entered(edits ui: Ui): bool {
+        let count = this.field.commits.get(edits: ui.signals);
+        let fresh = count > this.told;
+        this.told = count;
+        return fresh;
+    }
+
+    pub safe func text(edits ui: Ui): string {
+        return textString(ui.core.elements.texts, this.field.text.get(edits: ui.signals));
+    }
+
+    pub safe func write(edits ui: Ui, text: string): Result[void, UiError] {
+        return textFieldSetText(edits: ui, this.field, sourceOf(text));
+    }
+
+    ## Has the keyboard type in this field, once it is on the screen.
+    pub safe func focus(edits ui: Ui): void {
+        focusDefer(edits: ui.core.input.focus, this.field.host, None);
+    }
+}
+
+## A length inside a field, which is drawn FIELD_PART of FIELD_WHOLE as large.
+func beforeShrinking(length: int): Fixed {
+    return Fixed.from(length).mulDiv(FIELD_WHOLE, FIELD_PART);
+}
+
+## The look of a field. Loup UI's fields can only show the letters of its picture font, face 0, which are large beside
+## the others. So a field is made larger than it should be, and `addEntry` shrinks it.
+func fieldStyle(): TextFieldStyle {
+    var style = textFieldStyle(look, SIZES);
+    style.face = 0;
+    style.size = Fixed.from(FIELD_LETTERS);
+    style.padding = Thickness.symmetric(beforeShrinking(12), beforeShrinking(10));
+    style.border = Thickness.uniform(beforeShrinking(1));
+    style.minHeight = beforeShrinking(38);
+    style.caretWidth = beforeShrinking(1);
+    return style;
+}
+
+pub safe func addEntry(edits ui: Ui, parent: NodeId, hint: string, secret: bool): Result[Entry, UiError] {
+    var options = textFieldOptions();
+    options.secret = secret;
+    let field = textFieldNew(edits: ui, sourceOf(""), options, fieldStyle())?;
+    let part = Fixed.one().mulDiv(FIELD_PART, FIELD_WHOLE);
+    setLayoutTransform(edits: ui.core.elements, field.host, Some(Affine.scaling(part, part)))?;
+    setCornerRadius(edits: ui.core.elements, field.host, CornerRadius.uniform(beforeShrinking(8)))?;
+    appendChild(edits: ui.core.elements, parent, field.host)?;
+    textFieldSetPlaceholder(edits: ui, field, sourceOf(hint))?;
+    return Ok(Entry(field, parent));
+}
+
+## How a list of rows of one height behaves, of which one can be selected. `event` hears what happens to the rows.
+pub func listOptions(platform: Platform, event: fn(edits SignalStore, int, int, int, int): void): ItemsOptions {
+    var layout = linearLayout(Axis.Vertical, ExtentMode.Uniform);
+    layout.spacing = Fixed.from(ROW_GAP);
+    var options = itemsOptions(look, SIZES, layout, SelectionMode.Single, platform);
+    options.event = event;
+    return options;
+}

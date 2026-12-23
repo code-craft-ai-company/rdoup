@@ -7,8 +7,8 @@
 # the loop. With no connection the loop sleeps until the user does something. With one it draws steadily, and gives
 # RDOUP every frame through `App.client()` to move the network along.
 #
-# Two pages share the window: the form, drawn by Loup UI, and the remote screen, whose pixels RDOUP puts in the window
-# itself.
+# The window shows either RDOUP's own pages, drawn by Loup UI, or the remote screen, whose pixels RDOUP puts in the
+# window itself.
 
 from loup.ui.error import (UiError);
 from loup.ui.fixed import (DeviceRect, Fixed, Point, Size);
@@ -23,17 +23,20 @@ from loup.ui.core.windows import (windowRepaint, windowResize, windowScale, wind
 from loup.ui.paint.tile import (Tile);
 from io.fs import (isDir);
 from system.time import (sleepNs);
-from app.address import (Protocol, parseAddress);
+from app.address import (parseAddress);
 from app.clipboard import (LocalClipboard);
 from app.connection import (Connection);
-from app.form import (Form, FormState, Wish, buildForm, fieldText);
+from app.details import (Progress);
 from app.keys import (Keyboard);
 from app.licences import (LicenceFiles);
 from app.pointer import (DrawnPointer);
+from app.saved import (connectionTo, newConnection);
 from app.sessions import (openSession);
+from app.settings import (ScreenSize);
 from app.speaker import (Speaker);
 from app.trust import (KnownComputers, Standing);
 from app.viewport import (Viewport, fit, toRemote, toWindow, windowRow);
+from app.window import (MainWindow, Request, buildWindow);
 from base.folder import (SharedFolder);
 from base.framebuffer import (Area, BLACK);
 from base.local import (LocalComputer);
@@ -45,7 +48,7 @@ from link.tcp import (TcpLink);
 
 ## Frames the backend's loop runs with a connection before `between` is called.
 pub const FRAMES_PER_TURN: int = 4;
-## Turns the loop goes on drawing after the form changed, so that the change reaches the screen before the loop sleeps.
+## Turns the loop goes on drawing after a page changed, so that the change reaches the screen before the loop sleeps.
 const SETTLING_TURNS: int = 4;
 ## After this many frames in which nothing arrived and the user did nothing, each frame is followed by a rest. It saves
 ## the processor, and a key pressed meanwhile waits no longer than one rest.
@@ -74,20 +77,20 @@ pub struct Host {
 
 pub class App {
     let host: Host;
-    let form: Form;
+    let window: MainWindow;
     let known: KnownComputers;
     var connection: Option[Connection] = None;
     ## The computer's host name and port.
     var computer: string = "";
     var fingerprint: string = "";
-    ## Whether the remote screen fills the window; the form does otherwise.
+    ## Whether the remote screen fills the window; RDOUP's pages do otherwise.
     var remote: bool = false;
     ## The user pressed the key that disconnects.
     var leaving: bool = false;
     ## The window's size in device-independent units, and the pixels in one of them.
     var size: Size;
     var scale: Fixed = Fixed.one();
-    ## The sentence on the form.
+    ## The sentence on the page about how connecting goes.
     var shown: string = "";
     var settling: int = SETTLING_TURNS;
     var quiet: int = 0;
@@ -104,9 +107,9 @@ pub class App {
     var view: Viewport;
     var viewFor: int = -1;
 
-    new(host: Host, form: Form) {
+    new(host: Host, window: MainWindow) {
         this.host = host;
-        this.form = form;
+        this.window = window;
         this.known = KnownComputers(host.folder);
         this.size = Size.zero();
         this.keyboard = Keyboard();
@@ -158,7 +161,10 @@ pub class App {
                     }
                     this.keyboard.settle(connection.session);
                     connection.flush();
-                    this.speaker.turn(connection.session.takeSound());
+                    let sound = connection.session.takeSound();
+                    if (this.window.settings.sound) {
+                        this.speaker.turn(sound);
+                    }
                     this.rest(busy or acted);
                     return this.paint(connection.session);
                 }
@@ -356,45 +362,53 @@ pub class App {
         if (this.settling > 0) {
             this.settling = this.settling - 1;
         }
-        match this.form.takeWish(edits: ui) {
-            Wish.Connect => {
+        match this.window.turn(edits: ui)? {
+            Request.Connect => {
                 this.connect(edits: ui)?;
             },
-            Wish.Trust => {
+            Request.Trust => {
                 this.known.remember(this.computer, this.fingerprint);
                 this.answerTrust(true);
             },
-            Wish.Cancel => {
-                this.disconnect();
-                this.show(edits: ui, FormState.Idle, "Cancelled.")?;
+            Request.Cancel => {
+                if (this.connection.is_some()) {
+                    this.disconnect();
+                    this.show(edits: ui, Progress.Idle, "Cancelled.")?;
+                }
             },
-            Wish.Nothing => {},
+            Request.Nothing => {},
+        }
+        if (this.window.takeChanged()) {
+            this.settling = SETTLING_TURNS;
         }
         match this.connection {
             Some(connection) => {
                 match connection.phase() {
                     Phase.Opening(step) => {
-                        this.show(edits: ui, FormState.Busy, step)?;
+                        this.show(edits: ui, Progress.Busy, step)?;
                     },
                     Phase.AskTrust(fingerprint) => {
                         this.askTrust(edits: ui, fingerprint)?;
                     },
                     Phase.Running => {
                         if (this.leaving) {
-                            this.leave(edits: ui, "Disconnected.")?;
+                            this.leave(edits: ui, Progress.Idle, "Disconnected.")?;
                         } else if (not this.remote) {
                             this.remote = true;
+                            this.window.noteUse(edits: ui)?;
                             this.clipboard.look();
                             this.size = windowSize(ui.core.windows, 0);
                             this.scale = windowScale(ui.core.windows, 0);
                         }
                         if (this.remote) {
                             this.hideArrow(ui.core.ports, this.drawnPointer.hidesArrow());
-                            this.clipboard.exchange(edits: ui, connection.session)?;
+                            if (this.window.settings.clipboard) {
+                                this.clipboard.exchange(edits: ui, connection.session)?;
+                            }
                         }
                     },
                     Phase.Closed(reason) => {
-                        this.leave(edits: ui, reason)?;
+                        this.leave(edits: ui, Progress.Failed, reason)?;
                     },
                 }
             },
@@ -430,9 +444,8 @@ pub class App {
             this.answerTrust(true);
             return Ok(());
         }
-        # the form has room for six lines, which must hold the whole fingerprint
         let question = i"{$ introduction $} Its certificate: {$ fingerprint $}";
-        return this.show(edits: ui, FormState.Asking, question);
+        return this.show(edits: ui, Progress.Asking, question);
     }
 
     func answerTrust(accepted: bool): void {
@@ -444,33 +457,31 @@ pub class App {
         }
     }
 
-    ## Starts the connection the form describes.
+    ## Starts the connection that the page shows.
     safe modifier func connect(edits ui: Ui): Result[void, UiError] {
-        match parseAddress(fieldText(edits: ui, this.form.address)) {
+        # a sentence from an earlier try may come again
+        this.shown = "";
+        let chosen = this.window.chosen(edits: ui);
+        match parseAddress(chosen.address()) {
             Err(problem) => {
-                return this.show(edits: ui, FormState.Idle, problem);
+                return this.show(edits: ui, Progress.Failed, problem);
             },
             Ok(address) => {
                 var lent: Option[SharedFolder] = None;
-                match this.sharedFolder(fieldText(edits: ui, this.form.folder), address.protocol) {
+                match this.sharedFolder(chosen.folder) {
                     Ok(folder) => {
                         lent = folder;
                     },
                     Err(problem) => {
-                        return this.show(edits: ui, FormState.Idle, problem);
+                        return this.show(edits: ui, Progress.Failed, problem);
                     },
                 }
-                let typed = fieldText(edits: ui, this.form.user);
-                let login = Login(
-                    user = if (typed.len() > 0) { typed } else { address.user },
-                    domain = address.domain,
-                    password = fieldText(edits: ui, this.form.password)
-                );
+                let (domain, user) = splitUser(chosen.user);
+                let login = Login(user = user, domain = domain, password = this.window.password(edits: ui));
                 let licences = LicenceFiles(this.host.folder, this.host.random);
                 let local = LocalComputer(this.host.random, licences, this.host.pictures, lent);
-                # a Windows session is made as large as the window
-                let window = surfaceRect(ui.core, 0);
-                let session = openSession(address.protocol, login, local, window.x1, window.y1);
+                let (width, height) = this.wantedSize(ui);
+                let session = openSession(address.protocol, login, local, width, height);
                 this.disconnect();
                 this.computer = i"{$ address.host $}:{$ address.port $}";
                 this.connection = Some(Connection(session, TcpLink(this.host.sockets, address.host, address.port)));
@@ -479,16 +490,20 @@ pub class App {
         return Ok(());
     }
 
-    ## The folder that the form names, none when that field is empty, or what is wrong with it.
-    func sharedFolder(typed: string, protocol: Protocol): Result[Option[SharedFolder], string] {
+    ## The size of screen to ask a Windows computer for.
+    func wantedSize(reads ui: Ui): tuple[int, int] {
+        let window = surfaceRect(ui.core, 0);
+        return match this.window.settings.screen {
+            ScreenSize.Window => (window.x1, window.y1),
+            ScreenSize.Hd => (1280, 720),
+            ScreenSize.FullHd => (1920, 1080),
+        };
+    }
+
+    ## The folder that a connection names, none for an empty name, or what is wrong with it.
+    func sharedFolder(typed: string): Result[Option[SharedFolder], string] {
         if (typed.len() == 0) {
             return Ok(None);
-        }
-        match protocol {
-            Protocol.Vnc => {
-                return Err("Only Remote Desktop can share a folder. Leave that field empty for VNC.");
-            },
-            Protocol.Rdp => {},
         }
         let path = if (typed.starts_with("~")) { this.host.home + typed.slice(1, typed.len()) } else { typed };
         if (not isDir(path)) {
@@ -501,25 +516,25 @@ pub class App {
         }
     }
 
-    ## Ends the connection and shows the form again, with the reason on it.
-    safe modifier func leave(edits ui: Ui, reason: string): Result[void, UiError] {
+    ## Ends the connection and shows RDOUP's own pages again, with the reason.
+    safe modifier func leave(edits ui: Ui, progress: Progress, reason: string): Result[void, UiError] {
         this.disconnect();
         if (this.remote) {
             this.remote = false;
             this.hideArrow(ui.core.ports, false);
             this.drawnPointer.reset();
-            # the form has not been drawn, nor heard of a new size, since the remote screen covered it
+            # RDOUP's pages have not been drawn, nor heard of a new size, since the remote screen covered them
             windowResize(edits: ui.core.windows, 0, this.size, this.scale);
             windowRepaint(edits: ui.core.windows, 0);
         }
-        return this.show(edits: ui, FormState.Idle, reason);
+        return this.show(edits: ui, progress, reason);
     }
 
-    ## Changes the form, and has it drawn. No two states of the form have the same sentence.
-    safe modifier func show(edits ui: Ui, state: FormState, sentence: string): Result[void, UiError] {
+    ## Shows how connecting is going, and has it drawn. No two stages have the same sentence.
+    safe modifier func show(edits ui: Ui, progress: Progress, sentence: string): Result[void, UiError] {
         if (sentence != this.shown) {
             this.shown = sentence;
-            this.form.show(edits: ui, state, sentence)?;
+            this.window.show(edits: ui, progress, sentence)?;
             this.settling = SETTLING_TURNS;
         }
         return Ok(());
@@ -560,8 +575,32 @@ func bytesOf(source: TextByteSource): list[int] {
     return out;
 }
 
-## Builds RDOUP's form in `ui` and the app around it. `address` is what the address field starts with.
+## A user name apart from the Windows domain that may stand before it: `OFFICE\sam`.
+func splitUser(name: string): tuple[string, string] {
+    let domain = name.split("\\")[0];
+    if (domain.len() == name.len()) {
+        return ("", name);
+    }
+    return (domain, name.substring(domain.len() + 1, name.len()));
+}
+
+## Builds RDOUP's window in `ui` and the app around it. An `address` is shown at once, ready to sign in.
 pub safe func openApp(edits ui: Ui, ports: Ports, host: Host, address: string): Result[App, UiError] {
-    let form = buildForm(edits: ui, ports, host.platform, address)?;
-    return Ok(App(host, form));
+    let window = buildWindow(edits: ui, ports, host.platform, host.folder)?;
+    let app = App(host, window);
+    if (address.len() > 0) {
+        match connectionTo(address) {
+            Ok(connection) => {
+                window.openUnsaved(edits: ui, connection)?;
+            },
+            Err(problem) => {
+                var unknown = newConnection();
+                unknown.name = address;
+                unknown.computer = address;
+                window.openUnsaved(edits: ui, unknown)?;
+                app.show(edits: ui, Progress.Failed, problem)?;
+            },
+        }
+    }
+    return Ok(app);
 }

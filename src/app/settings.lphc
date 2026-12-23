@@ -1,0 +1,80 @@
+@mode(host.native)
+
+# app.settings: what the user chose on the settings page, kept in a file.
+
+from app.entries import (entryLine, readEntries, writeEntries);
+
+const FILE: string = "settings.txt";
+
+pub enum Appearance {
+    ## Light or dark, as the rest of the desktop is.
+    System,
+    Light,
+    Dark,
+}
+
+## The size of screen that a Windows computer is asked for.
+pub enum ScreenSize {
+    ## As large as RDOUP's window.
+    Window,
+    Hd,
+    FullHd,
+}
+
+func appearanceName(appearance: Appearance): string {
+    return match appearance {
+        Appearance.System => "system",
+        Appearance.Light => "light",
+        Appearance.Dark => "dark",
+    };
+}
+
+func screenName(screen: ScreenSize): string {
+    return match screen {
+        ScreenSize.Window => "window",
+        ScreenSize.Hd => "1280x720",
+        ScreenSize.FullHd => "1920x1080",
+    };
+}
+
+func yesOrNo(value: bool): string {
+    return if (value) { "yes" } else { "no" };
+}
+
+pub class Settings {
+    let folder: string;
+    pub var appearance: Appearance = Appearance.System;
+    pub var screen: ScreenSize = ScreenSize.Window;
+    ## Whether the remote computer's sound is played here.
+    pub var sound: bool = true;
+    ## Whether what is copied on one computer can be pasted on the other.
+    pub var clipboard: bool = true;
+
+    ## The settings kept in `folder`; what is not there, or not understood, is as it was at first.
+    new(folder: string) {
+        this.folder = folder;
+        for (entry in readEntries(folder + "/" + FILE)) {
+            for (appearance in [Appearance.Light, Appearance.Dark]) {
+                if (entry.get("appearance") == Some(appearanceName(appearance))) {
+                    this.appearance = appearance;
+                }
+            }
+            for (screen in [ScreenSize.Hd, ScreenSize.FullHd]) {
+                if (entry.get("screen") == Some(screenName(screen))) {
+                    this.screen = screen;
+                }
+            }
+            this.sound = entry.get("sound") != Some("no");
+            this.clipboard = entry.get("clipboard") != Some("no");
+        }
+    }
+
+    ## Writes the settings to the file. Answers whether that worked.
+    pub func keep(): bool {
+        let text = entryLine("appearance", appearanceName(this.appearance))
+            + entryLine("screen", screenName(this.screen))
+            + entryLine("sound", yesOrNo(this.sound))
+            + entryLine("clipboard", yesOrNo(this.clipboard));
+        return writeEntries(this.folder, FILE, text);
+    }
+}

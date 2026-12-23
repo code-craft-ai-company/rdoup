@@ -1,0 +1,60 @@
+@mode(host.native)
+
+# app.entries: the format of RDOUP's own files, which people can read and change. An entry is a few lines of
+# "name = value", and an empty line ends it. A line that starts with "#" is a remark.
+
+from io.fs import (createDir, exists, isDir, readText, writeText);
+
+const SIGN: string = "=";
+
+## The entries in a text.
+pub func parseEntries(text: string): list[dict[string, string]] {
+    var entries: list[dict[string, string]] = [];
+    var entry: dict[string, string] = {};
+    # the empty line added at the end closes the last entry
+    for (line in (text + "\n\n").split("\n")) {
+        let written = line.trim();
+        if (written.len() == 0) {
+            if (entry.len() > 0) {
+                entries.push(entry);
+                entry = {};
+            }
+        } else if (not written.starts_with("#")) {
+            let name = written.split(SIGN)[0];
+            if (name.len() < written.len()) {
+                entry[name.trim()] = written.substring(name.len() + 1, written.len()).trim();
+            }
+        }
+    }
+    return entries;
+}
+
+## The line for one value. A value cannot hold a line of its own.
+pub func entryLine(name: string, value: string): string {
+    return name + " " + SIGN + " " + value.replace("\n", " ") + "\n";
+}
+
+## The entries in a file, none when there is no such file or it cannot be read.
+pub func readEntries(path: string): list[dict[string, string]] {
+    try {
+        if (exists(path)) {
+            return parseEntries(readText(path));
+        }
+    } catch (IoError as problem) {
+        # RDOUP starts without what it kept rather than not at all
+    }
+    return [];
+}
+
+## Writes a file in `folder`, which is made when it is not there. Answers whether that worked.
+pub func writeEntries(folder: string, name: string, text: string): bool {
+    try {
+        if (not isDir(folder)) {
+            createDir(folder);
+        }
+        writeText(folder + "/" + name, text);
+        return true;
+    } catch (IoError as problem) {
+        return false;
+    }
+}

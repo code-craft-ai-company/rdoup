@@ -9,8 +9,8 @@ from loup.ui.backend.wayland.backend import (WlConfig, WlRun, wlAcquire, wlBacke
 from loup.ui.backend.common.audioplug import (AudioPlug);
 from loup.ui.backend.wayland.client import (WlClient);
 from loup.ui.core.ui import (Ui);
-from loup.ui.text.atlas_bundled import (bundledFacePort);
 from app.app import (FRAMES_PER_TURN, Host, openApp);
+from app.letters import (letterPort);
 from files.posix import (posixFiles);
 from link.linux import (linuxCalls);
 from link.posix import (posixRandom);
@@ -53,7 +53,7 @@ safe func run(address: string, plug: Option[AudioPlug]): Result[void, UiError] {
     state.deadline = 0;
     # a test aid: a hash of every pixel of every frame
     state.hashCanvas = false;
-    let app = openApp(edits: ui, wlPorts(Some(bundledFacePort())), host, address)?;
+    let app = openApp(edits: ui, wlPorts(Some(letterPort())), host, address)?;
     # `closes` counts the times the user asked for the window to be closed
     while (client.closes == 0) {
         app.between(edits: ui)?;

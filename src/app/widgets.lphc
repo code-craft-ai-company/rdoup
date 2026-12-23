@@ -1,0 +1,193 @@
+@mode(host.native)
+
+# app.widgets: the shapes that RDOUP's pages are put together from.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Axis, Fixed, Thickness);
+from loup.ui.controls.button import (buttonSetEnabled);
+from loup.ui.controls.ids import (P_CTL_VARIANT);
+from loup.ui.controls.text import (textSetTextIn);
+from loup.ui.core.element import (ElementKind, ElementStore, NodeId, appendChild, elementNew, setPropWord);
+from loup.ui.core.layout import (Alignment, Visibility);
+from loup.ui.core.props import (CornerRadius, setBackground, setBorderBrush, setBorderThickness, setCornerRadius,
+    setCrossAlignment, setHeight, setHorizontalAlignment, setMargin, setOrientation, setPadding, setSpacing,
+    setVerticalAlignment, setVisibility, setWidth);
+from loup.ui.core.ui import (Ui, UiCore);
+from loup.ui.text_host import (sourceOf);
+from loup.ui.theme.roles import (ButtonKind, ControlState, C_ACCENT, C_BORDER_DEFAULT, C_SURFACE_RAISED,
+    C_TEXT_ON_ACCENT, C_TEXT_SECONDARY, G_TABS_GROUP, TY_BODY, TY_CAPTION, TY_TITLE, buttonKindCode, groupRole,
+    stateCode);
+from app.look import (Entry, PushButton, addButton, addEntry, addLine);
+from app.saved import (System);
+
+## The colours of badges, counted as Loup UI counts the colours of groups of tabs.
+const BADGE_BLUE: int = 1;
+const BADGE_GREEN: int = 4;
+const BADGE_PURPLE: int = 6;
+## From this size on, a badge has a large letter.
+const LARGE_BADGE: int = 48;
+
+pub func units(count: int): Fixed {
+    return Fixed.from(count);
+}
+
+## Things below each other, or next to each other, `gap` apart.
+pub func addStack(edits elements: ElementStore, parent: NodeId, axis: Axis, gap: int): Result[NodeId, UiError] {
+    let node = elementNew(edits: elements, ElementKind.Linear, 0)?;
+    setOrientation(edits: elements, node, axis)?;
+    setSpacing(edits: elements, node, units(gap))?;
+    if (axis == Axis.Horizontal) {
+        setCrossAlignment(edits: elements, node, Alignment.Center)?;
+    }
+    appendChild(edits: elements, parent, node)?;
+    return Ok(node);
+}
+
+## A box with round corners, in one of the theme's colours.
+pub func addBox(edits elements: ElementStore, parent: NodeId, colour: int, corner: int): Result[NodeId, UiError] {
+    let node = elementNew(edits: elements, ElementKind.Border, 0)?;
+    setBackground(edits: elements, node, Some(colour))?;
+    setCornerRadius(edits: elements, node, CornerRadius.uniform(units(corner)))?;
+    appendChild(edits: elements, parent, node)?;
+    return Ok(node);
+}
+
+## A white card, whose contents go below each other. Answers the element that holds them.
+pub func addCard(edits elements: ElementStore, parent: NodeId, gap: int): Result[NodeId, UiError] {
+    let card = addBox(edits: elements, parent, C_SURFACE_RAISED, 12)?;
+    setBorderBrush(edits: elements, card, Some(C_BORDER_DEFAULT))?;
+    setBorderThickness(edits: elements, card, Thickness.uniform(units(1)))?;
+    setPadding(edits: elements, card, Thickness.uniform(units(20)))?;
+    return addStack(edits: elements, card, Axis.Vertical, gap);
+}
+
+func setSquare(edits elements: ElementStore, node: NodeId, width: int, height: int): Result[void, UiError] {
+    setWidth(edits: elements, node, Some(units(width)))?;
+    setHeight(edits: elements, node, Some(units(height)))?;
+    return Ok(());
+}
+
+func setCentred(edits elements: ElementStore, node: NodeId): Result[void, UiError] {
+    setHorizontalAlignment(edits: elements, node, Alignment.Center)?;
+    setVerticalAlignment(edits: elements, node, Alignment.Center)?;
+    return Ok(());
+}
+
+## RDOUP's emblem: a screen on its foot, drawn with boxes.
+pub func addEmblem(edits elements: ElementStore, parent: NodeId, size: int): Result[NodeId, UiError] {
+    let emblem = addBox(edits: elements, parent, C_ACCENT, size / 4)?;
+    setSquare(edits: elements, emblem, size, size)?;
+    let drawing = addStack(edits: elements, emblem, Axis.Vertical, 0)?;
+    setCentred(edits: elements, drawing)?;
+    let screen = addBox(edits: elements, drawing, C_ACCENT, size / 12)?;
+    setSquare(edits: elements, screen, size * 5 / 9, size * 3 / 8)?;
+    setBorderBrush(edits: elements, screen, Some(C_TEXT_ON_ACCENT))?;
+    setBorderThickness(edits: elements, screen, Thickness.uniform(units(size / 16)))?;
+    let neck = addBox(edits: elements, drawing, C_TEXT_ON_ACCENT, 0)?;
+    setSquare(edits: elements, neck, size / 9, size / 14)?;
+    setHorizontalAlignment(edits: elements, neck, Alignment.Center)?;
+    let foot = addBox(edits: elements, drawing, C_TEXT_ON_ACCENT, 0)?;
+    setSquare(edits: elements, foot, size / 3, size / 16)?;
+    setHorizontalAlignment(edits: elements, foot, Alignment.Center)?;
+    return Ok(emblem);
+}
+
+## The coloured square of a connection, with the first letter of its name.
+pub struct Badge {
+    pub box: NodeId;
+    pub letter: NodeId;
+}
+
+pub safe func addBadge(edits core: UiCore, parent: NodeId, size: int): Result[Badge, UiError] {
+    let box = addBox(edits: core.elements, parent, C_ACCENT, size / 4)?;
+    setSquare(edits: core.elements, box, size, size)?;
+    let letters = if (size < LARGE_BADGE) { TY_BODY } else { TY_TITLE };
+    let letter = addLine(edits: core, box, "", letters, C_TEXT_ON_ACCENT)?;
+    setCentred(edits: core.elements, letter)?;
+    return Ok(Badge(box = box, letter = letter));
+}
+
+pub safe func showBadge(edits core: UiCore, badge: Badge, name: string, system: System): Result[void, UiError] {
+    let colour = match system {
+        System.Linux => BADGE_GREEN,
+        System.Windows => BADGE_BLUE,
+        System.Mac => BADGE_PURPLE,
+    };
+    let role = groupRole(G_TABS_GROUP, colour, stateCode(ControlState.Normal));
+    setBackground(edits: core.elements, badge.box, Some(role))?;
+    return textSetTextIn(edits: core, badge.letter, sourceOf(firstLetter(name)));
+}
+
+## The first character of a name, as a capital.
+func firstLetter(name: string): string {
+    return if (name.len() == 0) { "?" } else { name.substring(0, 1).toUpperCase() };
+}
+
+## A text that starts with a capital. The network's and the addresses' complaints do not.
+pub func asSentence(text: string): string {
+    return if (text.len() == 0) { "" } else { firstLetter(text) + text.substring(1, text.len()) };
+}
+
+## A field below its caption, in a row of their own.
+pub safe func addLabelled(edits ui: Ui, parent: NodeId, caption: string, hint: string,
+        secret: bool): Result[Entry, UiError] {
+    let row = addStack(edits: ui.core.elements, parent, Axis.Vertical, 6)?;
+    addLine(edits: ui.core, row, caption, TY_CAPTION, C_TEXT_SECONDARY)?;
+    return addEntry(edits: ui, row, hint, secret);
+}
+
+## A row of buttons of which one is chosen.
+pub class Choice {
+    let buttons: list[PushButton];
+    ## The number of the chosen one.
+    pub var chosen: int = -1;
+
+    new(buttons: list[PushButton]) {
+        this.buttons = buttons;
+    }
+
+    ## Chooses a button, and shows it in the colour of the window's main button.
+    pub safe modifier func choose(edits ui: Ui, index: int): Result[void, UiError] {
+        this.chosen = index;
+        for (i in 0..this.buttons.len()) {
+            let kind = if (i == index) { ButtonKind.Primary } else { ButtonKind.Standard };
+            let node = this.buttons[i].node;
+            setPropWord(edits: ui.core.elements, node, P_CTL_VARIANT, buttonKindCode(kind))?;
+            # enabling a button paints it, in its new kind's colours
+            buttonSetEnabled(edits: ui, node, true)?;
+        }
+        return Ok(());
+    }
+
+    ## Chooses the button that the user pressed. Answers whether there was one.
+    pub safe modifier func turn(edits ui: Ui): Result[bool, UiError] {
+        for (i in 0..this.buttons.len()) {
+            if (this.buttons[i].pressed(edits: ui) and i != this.chosen) {
+                this.choose(edits: ui, i)?;
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+}
+
+pub safe func addChoice(edits ui: Ui, parent: NodeId, captions: list[string]): Result[Choice, UiError] {
+    let row = addStack(edits: ui.core.elements, parent, Axis.Horizontal, 8)?;
+    var buttons: list[PushButton] = [];
+    for (caption in captions) {
+        buttons.push(addButton(edits: ui, row, ButtonKind.Standard, caption)?);
+    }
+    return Ok(Choice(buttons));
+}
+
+pub func showWhen(edits elements: ElementStore, node: NodeId, shown: bool): Result[void, UiError] {
+    return setVisibility(edits: elements, node, if (shown) { Visibility.Visible } else { Visibility.Collapsed });
+}
+
+pub safe func setTextIn(edits core: UiCore, node: NodeId, text: string): Result[void, UiError] {
+    return textSetTextIn(edits: core, node, sourceOf(text));
+}
+
+pub func spaceAbove(edits elements: ElementStore, node: NodeId, space: int): Result[void, UiError] {
+    return setMargin(edits: elements, node, Thickness.of(Fixed.zero(), units(space), Fixed.zero(), Fixed.zero()));
+}
