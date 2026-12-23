@@ -1,0 +1,86 @@
+@mode(host.native)
+
+# vnc.auth: the two password exchanges RDOUP speaks over RFB.
+#
+# - VNC authentication (type 2): the server sends 16 random bytes, the client returns them encrypted with the password.
+# - Apple authentication (type 30): what macOS Screen Sharing uses for a macOS account. A Diffie-Hellman exchange makes
+#   an AES key and the client sends the user name and password under it.
+
+from base.wire import (Reader, Writer, ProtocolError, utf8);
+from legacy.des import (desEncrypt);
+from legacy.md5 import (md5);
+from loup.crypto.cipher.aes import (keyExpansion, aesNumRounds, aesEncryptBlock);
+from loup.crypto.math.uint import (fromBytesBE, toBytesBE);
+from loup.crypto.math.modular import (modExp);
+
+const APPLE_FIELD: int = 64;
+
+func reversedBits(b: int): int {
+    var out = 0;
+    for (i in 0..8) {
+        out = out | (((b >> i) & 1) << (7 - i));
+    }
+    return out;
+}
+
+## The answer to a VNC authentication challenge. Only the first 8 bytes of a password count, and RFB feeds each to DES
+## with its bits in reverse order: a quirk of the first implementation that every one since has had to copy.
+pub func vncResponse(password: string, challenge: list[int]): list[int] {
+    let given = utf8(password);
+    var key: list[int] = [];
+    for (i in 0..8) {
+        key.push(if (i < given.len()) { reversedBits(given[i]) } else { 0 });
+    }
+    return desEncrypt(key, challenge);
+}
+
+## What the server sends to open Apple authentication.
+pub struct AppleOffer {
+    pub generator: list[int];
+    pub prime: list[int];
+    pub serverKey: list[int];
+}
+
+pub func readAppleOffer(message: list[int]): AppleOffer {
+    let r = Reader(message);
+    safe {
+        let generator = r.take(2);
+        let size = r.u16be();
+        let prime = r.take(size);
+        return AppleOffer(generator = generator, prime = prime, serverKey = r.take(size));
+    }
+}
+
+## `text` as a 64-byte field: its bytes, a zero, then random filler, so the ciphertext does not show its length.
+func appleField(text: string, filler: list[int]): list[int] {
+    let bytes = utf8(text);
+    if (bytes.len() >= APPLE_FIELD) {
+        throw ValueError("macOS accepts at most 63 bytes of user name and of password");
+    }
+    var out = bytes;
+    out.push(0);
+    return out + filler.slice(out.len(), APPLE_FIELD);
+}
+
+## The answer to `offer`: 128 bytes of encrypted login, then this side's public key. `random` makes n random bytes.
+pub func appleResponse(offer: AppleOffer, user: string, password: string, random: fn(int): list[int]): list[int] {
+    let size = offer.prime.len();
+    if (size < 16) {
+        throw ProtocolError("the server offered a key exchange too small to be real");
+    }
+    let prime = fromBytesBE(offer.prime);
+    let secret = fromBytesBE(random(size));
+    let publicKey = toBytesBE(modExp(fromBytesBE(offer.generator), secret, prime), size);
+    let agreed = toBytesBE(modExp(fromBytesBE(offer.serverKey), secret, prime), size);
+    let key = md5(agreed);
+    let schedule = keyExpansion(key);
+    let plain = appleField(user, random(APPLE_FIELD)) + appleField(password, random(APPLE_FIELD));
+    let w = Writer();
+    safe {
+        for (i in 0..plain.len() / 16) {
+            w.put(aesEncryptBlock(schedule, aesNumRounds(key), plain.slice(i * 16, i * 16 + 16)));
+        }
+        w.put(publicKey);
+    }
+    return w.bytes();
+}

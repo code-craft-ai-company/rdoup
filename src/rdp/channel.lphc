@@ -1,0 +1,80 @@
+@mode(host.native)
+
+# rdp.channel: what the channels beside the screen's have in common (MS-RDPBCGR section 3.1.5.2).
+#
+# The clipboard, the sound and the shared folder each have a channel, and each channel its own protocol. A message may
+# be cut in pieces; every piece starts with the size of the whole and two flags, for the first piece and the last.
+
+from base.queue import (ByteQueue);
+from base.wire import (ProtocolError, Reader, Writer);
+
+const FIRST_PIECE: int = 1;
+const LAST_PIECE: int = 2;
+const SHOW_PROTOCOL: int = 0x10;
+const PIECE_SIZE: int = 1600;
+
+## One protocol on its channel.
+pub interface Channel {
+    ## Takes a piece of a message from the server.
+    func receive(piece: list[int]): void;
+    ## The pieces to send, which this call removes.
+    func takeOutput(): list[list[int]];
+}
+
+## Puts the server's pieces together, and cuts messages into pieces.
+pub class Pieces {
+    ## No honest message is longer.
+    let limit: int;
+    let input: ByteQueue;
+    var output: list[list[int]] = [];
+
+    new(limit: int) {
+        this.limit = limit;
+        this.input = ByteQueue();
+    }
+
+    ## Adds a piece. The whole message, if this was its last piece.
+    pub modifier func add(piece: list[int]): Option[list[int]] {
+        let reader = Reader(piece);
+        var whole: Option[list[int]] = None;
+        safe {
+            let size = reader.u32le();
+            let flags = reader.u32le();
+            if ((flags & FIRST_PIECE) != 0) {
+                this.input.takeAll();
+            }
+            this.input.put(reader.rest());
+            if (size > this.limit or this.input.available() > this.limit) {
+                throw ProtocolError("the server sent too long a message on a channel");
+            }
+            if ((flags & LAST_PIECE) != 0) {
+                whole = Some(this.input.takeAll());
+            }
+        }
+        return whole;
+    }
+
+    ## Queues a message.
+    pub modifier func send(message: list[int]): void {
+        var at = 0;
+        while (at < message.len()) {
+            let end = if (at + PIECE_SIZE < message.len()) { at + PIECE_SIZE } else { message.len() };
+            let first = if (at == 0) { FIRST_PIECE } else { 0 };
+            let last = if (end == message.len()) { LAST_PIECE } else { 0 };
+            let piece = Writer();
+            safe {
+                piece.u32le(message.len());
+                piece.u32le(first | last | SHOW_PROTOCOL);
+                piece.put(message.slice(at, end));
+            }
+            this.output.push(piece.bytes());
+            at = end;
+        }
+    }
+
+    pub modifier func takeOutput(): list[list[int]] {
+        let out = this.output;
+        this.output = [];
+        return out;
+    }
+}

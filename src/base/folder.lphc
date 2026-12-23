@@ -1,0 +1,47 @@
+@mode(host.native)
+
+# base.folder: a folder of this computer that the remote one may use.
+#
+# A path is a list of names, from the shared folder down; the empty list is the folder itself.
+
+## What is known about a file or a folder.
+pub struct Entry {
+    pub name: string;
+    pub directory: bool;
+    pub size: int;
+    ## When it last changed, in nanoseconds since 1970.
+    pub changed: int;
+}
+
+## Why something was refused.
+pub enum Refusal {
+    ## Nothing has that name.
+    Missing,
+    ## Something has that name already.
+    Exists,
+    ## A folder that is to go still has something in it.
+    NotEmpty,
+    ## The system, or the rule that nothing outside the folder is touched.
+    Forbidden,
+}
+
+pub interface SharedFolder {
+    func look(path: list[string]): Option[Entry];
+    ## What is in a folder.
+    func list(path: list[string]): Result[list[Entry], Refusal];
+    ## Opens a file, to read it or to write in it as well, and answers with a number for it.
+    func open(path: list[string], writing: bool): Result[int, Refusal];
+    ## Makes an empty file, or empties the one there is, and opens it to write in.
+    func create(path: list[string]): Result[int, Refusal];
+    ## Bytes from a place in an open file; fewer at its end.
+    func read(file: int, offset: int, count: int): Result[list[int], Refusal];
+    func write(file: int, offset: int, data: list[int]): Result[void, Refusal];
+    ## Cuts an open file off at `size`, or fills it with zeros up to there.
+    func resize(file: int, size: int): Result[void, Refusal];
+    func close(file: int): void;
+    func createFolder(path: list[string]): Result[void, Refusal];
+    ## Deletes a file, or an empty folder.
+    func remove(path: list[string]): Result[void, Refusal];
+    ## Gives something another name or another place; nothing may be there yet.
+    func rename(path: list[string], target: list[string]): Result[void, Refusal];
+}

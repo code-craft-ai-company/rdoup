@@ -1,0 +1,197 @@
+@mode(host.native)
+
+# rdp.credssp: CredSSP (MS-CSSP), which Windows calls Network Level Authentication: signing in before the server
+# spends a desktop on the connection.
+#
+# Inside TLS, NTLM proves the password both ways. Its key then seals a hash of the server's TLS key, so that a machine
+# in the middle, with a TLS key of its own, is found out. Only after that does the client send the password itself,
+# which Windows needs to start the user's session.
+
+from base.session import (Login);
+from base.text import (utf16);
+from base.wire import (ProtocolError, utf8);
+from loup.crypto.hash.sha256 import (sha256);
+from rdp.der import (OCTETS, SEQUENCE, element, field, fieldOf, find, integer, numberOf);
+from rdp.ntlm import (Ntlm);
+from tls.client import (sameBytes);
+
+const VERSION: int = 6;
+## From this version on, the server's key is proved with a hash and a nonce.
+const HASHED: int = 5;
+const TO_SERVER: string = "CredSSP Client-To-Server Binding Hash";
+const TO_CLIENT: string = "CredSSP Server-To-Client Binding Hash";
+
+const LOGON_FAILURE: int = 0xc000006d;
+const PASSWORD_EXPIRED: int = 0xc0000071;
+const ACCOUNT_DISABLED: int = 0xc0000072;
+const PASSWORD_MUST_CHANGE: int = 0xc0000224;
+const ACCOUNT_LOCKED: int = 0xc0000234;
+
+enum Step {
+    Challenge,
+    Proof,
+    Done,
+}
+
+pub class CredSsp {
+    let login: Login;
+    let ntlm: Ntlm;
+    ## The server's public key, from its TLS certificate.
+    let serverKey: list[int];
+    let nonce: list[int];
+    var step: Step = Step.Challenge;
+    var hashed: bool = true;
+
+    new(login: Login, serverKey: list[int], random: fn(int): list[int]) {
+        this.login = login;
+        this.ntlm = Ntlm(login.user, login.domain, login.password, random);
+        this.serverKey = serverKey;
+        this.nonce = random(32);
+    }
+
+    ## The first message to the server.
+    pub modifier func start(): list[int] {
+        var token: list[int] = [];
+        safe {
+            token = this.ntlm.negotiate();
+        }
+        return request([field(1, tokens(token))]);
+    }
+
+    pub func isDone(): bool {
+        return match this.step {
+            Step.Done => true,
+            _ => false,
+        };
+    }
+
+    ## Answers a message from the server.
+    pub modifier func answer(message: list[int]): list[int] {
+        let content = find(message, 0).content;
+        match fieldOf(content, 4) {
+            Some(code) => {
+                throw ProtocolError(explain(numberOf(code)));
+            },
+            None => {},
+        }
+        match this.step {
+            Step.Challenge => {
+                match fieldOf(content, 0) {
+                    Some(version) => {
+                        this.hashed = numberOf(version) >= HASHED;
+                    },
+                    None => {},
+                }
+                let challenge = tokenOf(content);
+                var token: list[int] = [];
+                var proof: list[int] = [];
+                safe {
+                    token = this.ntlm.authenticate(challenge);
+                    proof = this.ntlm.seal(this.binding(TO_SERVER));
+                }
+                this.step = Step.Proof;
+                var fields = [field(1, tokens(token)), field(3, element(OCTETS, proof))];
+                if (this.hashed) {
+                    fields.push(field(5, element(OCTETS, this.nonce)));
+                }
+                return request(fields);
+            },
+            Step.Proof => {
+                this.checkServer(content);
+                this.step = Step.Done;
+                var secret: list[int] = [];
+                safe {
+                    secret = this.ntlm.seal(credentials(this.login));
+                }
+                return request([field(2, element(OCTETS, secret))]);
+            },
+            Step.Done => {
+                throw ProtocolError("CredSSP: a message came after the last one");
+            },
+        }
+    }
+
+    ## What is sealed to show that both ends of NTLM are the two ends of TLS.
+    func binding(label: string): list[int] {
+        if (not this.hashed) {
+            return this.serverKey;
+        }
+        return sha256(utf8(label) + [0] + this.nonce + this.serverKey);
+    }
+
+    modifier func checkServer(content: list[int]): void {
+        match fieldOf(content, 3) {
+            Some(value) => {
+                var proof: list[int] = [];
+                safe {
+                    proof = this.ntlm.unseal(find(value, 0).content);
+                }
+                var right = this.binding(TO_CLIENT);
+                if (not this.hashed) {
+                    # the old way: the same key with one added to its first byte
+                    right[0] = (right[0] + 1) & 255;
+                }
+                if (not sameBytes(proof, right)) {
+                    throw ProtocolError("someone is between this computer and the server: the server's keys differ");
+                }
+            },
+            None => {
+                throw ProtocolError("the server did not accept the user name or password");
+            },
+        }
+    }
+}
+
+func request(fields: list[list[int]]): list[int] {
+    var content = field(0, integer(VERSION));
+    for (part in fields) {
+        content = content + part;
+    }
+    return element(SEQUENCE, content);
+}
+
+func tokens(token: list[int]): list[int] {
+    return element(SEQUENCE, element(SEQUENCE, field(0, element(OCTETS, token))));
+}
+
+func tokenOf(content: list[int]): list[int] {
+    match fieldOf(content, 1) {
+        Some(value) => {
+            let one = find(find(value, 0).content, 0);
+            match fieldOf(one.content, 0) {
+                Some(token) => {
+                    return find(token, 0).content;
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    throw ProtocolError("CredSSP: the server sent no challenge");
+}
+
+## A user name and password as CredSSP wraps them.
+func credentials(login: Login): list[int] {
+    let parts = field(0, element(OCTETS, utf16(login.domain))) + field(1, element(OCTETS, utf16(login.user)))
+        + field(2, element(OCTETS, utf16(login.password)));
+    # 1: a password, not a smart card
+    return element(SEQUENCE, field(0, integer(1)) + field(1, element(OCTETS, element(SEQUENCE, parts))));
+}
+
+## A Windows status code in words.
+func explain(status: int): string {
+    let code = status & 0xffffffff;
+    if (code == LOGON_FAILURE) {
+        return "the user name or password is wrong";
+    }
+    if (code == PASSWORD_EXPIRED or code == PASSWORD_MUST_CHANGE) {
+        return "the password has expired and must be changed on the computer itself";
+    }
+    if (code == ACCOUNT_DISABLED) {
+        return "this account is disabled";
+    }
+    if (code == ACCOUNT_LOCKED) {
+        return "this account is locked";
+    }
+    return i"the server refused the sign-in (Windows status {$ code $})";
+}

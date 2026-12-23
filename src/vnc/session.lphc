@@ -1,0 +1,652 @@
+@mode(host.native)
+
+# vnc.session: the client side of RFB, the protocol of VNC (RFC 6143), and of macOS Screen Sharing.
+#
+# The session is a state machine over a queue of received bytes. `advance` handles one message if all of it has
+# arrived; otherwise it reports that it must wait. A rectangle of plain pixels is handled a row at a time, so a full
+# screen of them never has to be held twice.
+
+from base.cursor import (Cursor, CursorPicture);
+from base.framebuffer import (Framebuffer, Area, rgb);
+from base.inflate import (Inflater);
+from base.picture import (Picture);
+from base.queue import (ByteQueue);
+from base.session import (RemoteSession, Phase, Login, Key, LEFT_BUTTON, RIGHT_BUTTON, MIDDLE_BUTTON);
+from base.sound import (Sound);
+from base.text import (codePoints, toUtf8);
+from base.wire import (Reader, Writer, ProtocolError, utf8, printable);
+from vnc.auth import (vncResponse, readAppleOffer, appleResponse);
+from vnc.keysym import (keysymOf);
+from vnc.zrle import (drawZrle);
+
+# security types
+const SECURITY_NONE: int = 1;
+const SECURITY_VNC: int = 2;
+const QUESTION_MARK: int = 63;
+const SECURITY_APPLE: int = 30;
+
+# encodings; the negative ones are not pictures but news from the server
+const RAW: int = 0;
+const COPY: int = 1;
+const ZRLE: int = 16;
+const CURSOR: int = -239;
+const LARGEST_CURSOR: int = 1024;
+const DESKTOP_SIZE: int = -223;
+
+const RECT_HEADER: int = 12;
+## The most text a server may send as a reason, a name or a clipboard.
+const MAX_TEXT: int = 16777216;
+const MAX_COMPRESSED: int = 268435456;
+
+## What the session is waiting for.
+enum Wait {
+    Version,
+    SecurityList,
+    ## RFB 3.3, where the server chooses the security type.
+    SecurityChoice,
+    VncChallenge,
+    AppleOffer,
+    SecurityResult,
+    ## The text of a refusal.
+    Refusal,
+    ServerInit,
+    Message,
+    Rectangles,
+    Over,
+}
+
+pub class VncSession implements RemoteSession {
+    let login: Login;
+    let random: fn(int): list[int];
+    let input: ByteQueue = ByteQueue();
+    let frame: Framebuffer = Framebuffer();
+    let zlib: Inflater = Inflater();
+    var output: list[int] = [];
+    var state: Phase = Phase.Opening(step = "waiting for the server");
+    var wait: Wait = Wait.Version;
+    ## The protocol's minor version: 3, 7 or 8.
+    var minor: int = 8;
+    var name: string = "";
+    ## Rectangles of the current update still to come, and the raw one in progress (its next row is `raw.y`).
+    var rectangles: int = 0;
+    var raw: Area = Area(x = 0, y = 0, w = 0, h = 0);
+    var buttons: int = 0;
+    ## The pointer's new shape, until the program takes it.
+    var cursor: Option[Cursor] = None;
+    ## Text copied on the server that the program has not taken yet, in UTF-8.
+    var copied: Option[list[int]] = None;
+
+    ## `random` makes n random bytes; a test passes its own.
+    new(login: Login, random: fn(int): list[int]) {
+        this.login = login;
+        this.random = random;
+    }
+
+    pub func phase(): Phase {
+        return this.state;
+    }
+
+    pub func screen(): Framebuffer {
+        return this.frame;
+    }
+
+    pub func title(): string {
+        return this.name;
+    }
+
+    pub modifier func takeOutput(): list[int] {
+        let out = this.output;
+        this.output = [];
+        return out;
+    }
+
+    ## RFB as spoken here has no certificates, so there is nothing to answer.
+    pub func trust(accepted: bool): void {}
+
+    pub modifier func receive(data: list[int]): void {
+        safe {
+            this.input.put(data);
+        }
+        try {
+            while (this.advance()) {}
+        } catch (ProtocolError | ValueError as e) {
+            this.close(e.message);
+        }
+    }
+
+    modifier func close(reason: string): void {
+        this.wait = Wait.Over;
+        this.state = Phase.Closed(reason = reason);
+    }
+
+    modifier func send(message: Writer): void {
+        for (b in message.bytes()) {
+            this.output.push(b);
+        }
+    }
+
+    ## Handles the next message; false when it has not all arrived.
+    modifier func advance(): bool {
+        return match this.wait {
+            Wait.Version => this.readVersion(),
+            Wait.SecurityList => this.readSecurityList(),
+            Wait.SecurityChoice => this.readSecurityChoice(),
+            Wait.VncChallenge => this.readChallenge(),
+            Wait.AppleOffer => this.readApple(),
+            Wait.SecurityResult => this.readResult(),
+            Wait.Refusal => this.readRefusal(),
+            Wait.ServerInit => this.readInit(),
+            Wait.Message => this.readMessage(),
+            Wait.Rectangles => this.readRectangle(),
+            Wait.Over => false,
+        };
+    }
+
+    # --- opening ----------------------------------------------------------------------------------------------------
+
+    ## "RFB 003.008\n". macOS says 003.889 and speaks 3.8.
+    modifier func readVersion(): bool {
+        if (not this.input.has(12)) {
+            return false;
+        }
+        var greeting: list[int] = [];
+        safe {
+            greeting = this.input.take(12);
+        }
+        let text = printable(greeting);
+        if (not text.startsWith("RFB 003.")) {
+            throw ProtocolError("this is not a VNC server");
+        }
+        let theirs = text.slice(8, 11).toInt();
+        this.minor = if (theirs >= 8) { 8 } else if (theirs == 7) { 7 } else { 3 };
+        let w = Writer();
+        safe {
+            w.put(utf8(i"RFB 003.00{$ this.minor $}\n"));
+        }
+        this.send(w);
+        this.state = Phase.Opening(step = "signing in");
+        this.wait = if (this.minor == 3) { Wait.SecurityChoice } else { Wait.SecurityList };
+        return true;
+    }
+
+    modifier func readSecurityList(): bool {
+        if (not this.input.has(1) or not this.input.has(1 + this.input.peek(0))) {
+            return false;
+        }
+        var offered: list[int] = [];
+        safe {
+            let count = this.input.take(1)[0];
+            offered = this.input.take(count);
+        }
+        if (offered.len() == 0) {
+            this.wait = Wait.Refusal;
+            return true;
+        }
+        let chosen = this.chooseSecurity(offered);
+        this.output.push(chosen);
+        this.beginSecurity(chosen);
+        return true;
+    }
+
+    ## Apple's exchange when there is a user name to give it, else the VNC password, else no authentication at all.
+    func chooseSecurity(offered: list[int]): int {
+        if (offered.contains(SECURITY_APPLE) and this.login.user != "") {
+            return SECURITY_APPLE;
+        }
+        if (offered.contains(SECURITY_NONE)) {
+            return SECURITY_NONE;
+        }
+        if (offered.contains(SECURITY_VNC)) {
+            return SECURITY_VNC;
+        }
+        if (offered.contains(SECURITY_APPLE)) {
+            throw ProtocolError("this Mac wants a user name: vnc://name@host");
+        }
+        var kinds = "";
+        for (kind in offered) {
+            kinds = kinds + i" {$ kind $}";
+        }
+        throw ProtocolError(i"the server only offers sign-in methods RDOUP does not have (types{$ kinds $})");
+    }
+
+    modifier func readSecurityChoice(): bool {
+        if (not this.input.has(4)) {
+            return false;
+        }
+        var chosen = 0;
+        safe {
+            chosen = Reader(this.input.take(4)).u32be();
+        }
+        if (chosen == 0) {
+            this.wait = Wait.Refusal;
+        } else {
+            this.beginSecurity(chosen);
+        }
+        return true;
+    }
+
+    modifier func beginSecurity(kind: int): void {
+        if (kind == SECURITY_VNC) {
+            this.wait = Wait.VncChallenge;
+        } else if (kind == SECURITY_APPLE) {
+            this.wait = Wait.AppleOffer;
+        } else if (kind != SECURITY_NONE) {
+            throw ProtocolError(i"the server insists on sign-in method {$ kind $}, which RDOUP does not have");
+        } else if (this.minor == 8) {
+            this.wait = Wait.SecurityResult;
+        } else {
+            this.sendInit();
+        }
+    }
+
+    modifier func readChallenge(): bool {
+        if (not this.input.has(16)) {
+            return false;
+        }
+        let w = Writer();
+        safe {
+            w.put(vncResponse(this.login.password, this.input.take(16)));
+        }
+        this.send(w);
+        this.wait = Wait.SecurityResult;
+        return true;
+    }
+
+    modifier func readApple(): bool {
+        if (not this.input.has(4)) {
+            return false;
+        }
+        let size = 4 + 2 * this.input.peekU16be(2);
+        if (not this.input.has(size)) {
+            return false;
+        }
+        let w = Writer();
+        safe {
+            let offer = readAppleOffer(this.input.take(size));
+            w.put(appleResponse(offer, this.login.user, this.login.password, this.random));
+        }
+        this.send(w);
+        this.wait = Wait.SecurityResult;
+        return true;
+    }
+
+    modifier func readResult(): bool {
+        if (not this.input.has(4)) {
+            return false;
+        }
+        var result = 0;
+        safe {
+            result = Reader(this.input.take(4)).u32be();
+        }
+        if (result == 0) {
+            this.sendInit();
+        } else if (this.minor == 8) {
+            this.wait = Wait.Refusal;
+        } else {
+            throw ProtocolError("the server refused the sign-in");
+        }
+        return true;
+    }
+
+    modifier func readRefusal(): bool {
+        if (not this.hasText(0)) {
+            return false;
+        }
+        var reason = "";
+        safe {
+            reason = printable(this.takeCounted());
+        }
+        throw ProtocolError(i"the server refused: {$ reason $}");
+    }
+
+    ## Whether a text with its 4-byte length, `at` bytes ahead, has all arrived.
+    func hasText(at: int): bool {
+        if (not this.input.has(at + 4)) {
+            return false;
+        }
+        let size = this.input.peekU32be(at);
+        if (size > MAX_TEXT) {
+            throw ProtocolError("the server sent an unreasonably long text");
+        }
+        return this.input.has(at + 4 + size);
+    }
+
+    modifier func takeCounted(): list[int] {
+        var bytes: list[int] = [];
+        safe {
+            let size = Reader(this.input.take(4)).u32be();
+            bytes = this.input.take(size);
+        }
+        return bytes;
+    }
+
+    ## ClientInit: 1 asks to share the desktop with whoever is connected already.
+    modifier func sendInit(): void {
+        this.output.push(1);
+        this.wait = Wait.ServerInit;
+    }
+
+    modifier func readInit(): bool {
+        if (not this.hasText(20)) {
+            return false;
+        }
+        safe {
+            let r = Reader(this.input.take(20));
+            let w = r.u16be();
+            this.frame.resize(w, r.u16be());
+        }
+        this.name = printable(this.takeCounted());
+        this.sendFormat();
+        this.requestUpdate(false);
+        this.state = Phase.Running;
+        this.wait = Wait.Message;
+        return true;
+    }
+
+    ## Asks for 32-bit little-endian pixels and names the encodings understood, the best first.
+    modifier func sendFormat(): void {
+        let encodings = [ZRLE, COPY, RAW, CURSOR, DESKTOP_SIZE];
+        let w = Writer();
+        safe {
+            # SetPixelFormat: 32 bits a pixel, 24 of them colour, little-endian, true colour, 8 bits each of red, green, blue
+            w.put([0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+            w.put([2, 0]);
+            w.u16be(encodings.len());
+            for (e in encodings) {
+                w.u32be(e & 0xffffffff);
+            }
+        }
+        this.send(w);
+    }
+
+    ## Asks for the screen, or with `changes` for only what differs from what was sent before.
+    modifier func requestUpdate(changes: bool): void {
+        let w = Writer();
+        safe {
+            w.u8(3);
+            w.u8(if (changes) { 1 } else { 0 });
+            w.zeros(4);
+            w.u16be(this.frame.width());
+            w.u16be(this.frame.height());
+        }
+        this.send(w);
+    }
+
+    # --- running ----------------------------------------------------------------------------------------------------
+
+    modifier func readMessage(): bool {
+        if (not this.input.has(1)) {
+            return false;
+        }
+        let kind = this.input.peek(0);
+        if (kind == 0) {
+            return this.readUpdate();
+        }
+        if (kind == 1) {
+            return this.skipColourMap();
+        }
+        if (kind == 2) {
+            # the bell
+            safe {
+                this.input.take(1);
+            }
+            return true;
+        }
+        if (kind == 3) {
+            return this.readClipboard();
+        }
+        throw ProtocolError(i"the server sent the unknown message {$ kind $}");
+    }
+
+    modifier func readUpdate(): bool {
+        if (not this.input.has(4)) {
+            return false;
+        }
+        this.rectangles = this.input.peekU16be(2);
+        safe {
+            this.input.take(4);
+        }
+        this.wait = Wait.Rectangles;
+        return true;
+    }
+
+    ## A colour map means nothing to true-colour pixels.
+    modifier func skipColourMap(): bool {
+        if (not this.input.has(6)) {
+            return false;
+        }
+        let size = 6 + 6 * this.input.peekU16be(4);
+        if (not this.input.has(size)) {
+            return false;
+        }
+        safe {
+            this.input.take(size);
+        }
+        return true;
+    }
+
+    modifier func readClipboard(): bool {
+        if (not this.hasText(4)) {
+            return false;
+        }
+        safe {
+            this.input.take(4);
+        }
+        # Latin-1: a byte is a code point
+        this.copied = Some(toUtf8(this.takeCounted()));
+        return true;
+    }
+
+    modifier func readRectangle(): bool {
+        if (this.raw.h > 0) {
+            return this.readRawRow();
+        }
+        if (this.rectangles == 0) {
+            this.requestUpdate(true);
+            this.wait = Wait.Message;
+            return true;
+        }
+        if (not this.input.has(RECT_HEADER)) {
+            return false;
+        }
+        let area = Area(x = this.input.peekU16be(0), y = this.input.peekU16be(2), w = this.input.peekU16be(4), h = this.input.peekU16be(6));
+        let unsigned = this.input.peekU32be(8);
+        let encoding = if (unsigned >= 2147483648) { unsigned - 4294967296 } else { unsigned };
+        # how much follows the header, or None when even that is not known yet
+        let size = this.payloadSize(encoding, area);
+        if (not this.input.has(RECT_HEADER + (size ?? MAX_COMPRESSED))) {
+            return false;
+        }
+        safe {
+            this.input.take(RECT_HEADER);
+        }
+        this.rectangles = this.rectangles - 1;
+        this.drawRectangle(encoding, area, size ?? 0);
+        return true;
+    }
+
+    func payloadSize(encoding: int, area: Area): Option[int] {
+        if (encoding == RAW or encoding == DESKTOP_SIZE) {
+            return Some(0);
+        }
+        if (encoding == COPY) {
+            return Some(4);
+        }
+        if (encoding == CURSOR) {
+            if (area.w > LARGEST_CURSOR or area.h > LARGEST_CURSOR) {
+                throw ProtocolError("the server sent a pointer that is too large");
+            }
+            return Some(area.w * area.h * 4 + (area.w + 7) / 8 * area.h);
+        }
+        if (encoding == ZRLE) {
+            if (not this.input.has(RECT_HEADER + 4)) {
+                return None;
+            }
+            let size = this.input.peekU32be(RECT_HEADER);
+            if (size >= MAX_COMPRESSED - 4) {
+                throw ProtocolError("the server sent an unreasonably large rectangle");
+            }
+            return Some(4 + size);
+        }
+        throw ProtocolError(i"the server used the encoding {$ encoding $}, which was not offered");
+    }
+
+    modifier func drawRectangle(encoding: int, area: Area, size: int): void {
+        safe {
+            let payload = this.input.take(size);
+            if (encoding == RAW) {
+                this.raw = area;
+            } else if (encoding == COPY) {
+                let r = Reader(payload);
+                let fromX = r.u16be();
+                this.frame.copy(fromX, r.u16be(), area);
+            } else if (encoding == ZRLE) {
+                # the most a tile can take is its kind byte and 4 bytes a pixel (a run of one, in run-length form)
+                let limit = area.w * area.h * 4 + (area.w / 64 + 1) * (area.h / 64 + 1) * 400;
+                let data = this.zlib.inflate(payload.slice(4, payload.len()), limit);
+                drawZrle(data, edits: this.frame, area);
+            } else if (encoding == CURSOR) {
+                this.cursor = Some(Cursor.Picture(picture = readCursor(payload, area)));
+            } else if (encoding == DESKTOP_SIZE) {
+                this.frame.resize(area.w, area.h);
+            }
+        }
+    }
+
+    ## One row of a plain rectangle: 4 bytes a pixel, blue first.
+    modifier func readRawRow(): bool {
+        let row = this.raw;
+        if (not this.input.has(row.w * 4)) {
+            return false;
+        }
+        safe {
+            let bytes = this.input.take(row.w * 4);
+            for (x in 0..row.w) {
+                this.frame.put(row.x + x, row.y, rgb(bytes[x * 4 + 2], bytes[x * 4 + 1], bytes[x * 4]));
+            }
+            this.frame.touch(Area(x = row.x, y = row.y, w = row.w, h = 1));
+        }
+        this.raw = Area(x = row.x, y = row.y + 1, w = row.w, h = row.h - 1);
+        return true;
+    }
+
+    # --- input ------------------------------------------------------------------------------------------------------
+
+    func isRunning(): bool {
+        return match this.state {
+            Phase.Running => true,
+            _ => false,
+        };
+    }
+
+    modifier func sendPointer(x: int, y: int, mask: int): void {
+        let w = Writer();
+        safe {
+            w.u8(5);
+            w.u8(mask);
+            w.u16be(x);
+            w.u16be(y);
+        }
+        this.send(w);
+    }
+
+    pub modifier func pointer(x: int, y: int, buttons: int): void {
+        if (not this.isRunning()) {
+            return;
+        }
+        # RFB numbers the buttons left, middle, right
+        let left = if ((buttons & LEFT_BUTTON) != 0) { 1 } else { 0 };
+        let middle = if ((buttons & MIDDLE_BUTTON) != 0) { 2 } else { 0 };
+        let right = if ((buttons & RIGHT_BUTTON) != 0) { 4 } else { 0 };
+        this.buttons = left | middle | right;
+        this.sendPointer(x, y, this.buttons);
+    }
+
+    ## RFB has no wheel: a notch is a click of button 4 (up) or 5 (down).
+    pub modifier func wheel(x: int, y: int, notches: int): void {
+        if (not this.isRunning()) {
+            return;
+        }
+        let button = if (notches > 0) { 8 } else { 16 };
+        let count = if (notches > 0) { notches } else { 0 - notches };
+        for (i in 0..count) {
+            this.sendPointer(x, y, this.buttons | button);
+            this.sendPointer(x, y, this.buttons);
+        }
+    }
+
+    pub modifier func key(key: Key, down: bool): void {
+        let symbol = keysymOf(key);
+        if (not this.isRunning() or symbol == 0) {
+            return;
+        }
+        let w = Writer();
+        safe {
+            w.u8(4);
+            w.u8(if (down) { 1 } else { 0 });
+            w.zeros(2);
+            w.u32be(symbol);
+        }
+        this.send(w);
+    }
+
+    ## RFB's text is Latin-1. A character it does not have becomes a question mark.
+    pub modifier func offerText(text: list[int]): void {
+        if (not this.isRunning() or text.len() > MAX_TEXT) {
+            return;
+        }
+        let points = codePoints(text);
+        let w = Writer();
+        safe {
+            w.u8(6);
+            w.zeros(3);
+            w.u32be(points.len());
+            for (point in points) {
+                w.u8(if (point < 256) { point } else { QUESTION_MARK });
+            }
+        }
+        this.send(w);
+    }
+
+    pub modifier func takeCursor(): Option[Cursor] {
+        let cursor = this.cursor;
+        this.cursor = None;
+        return cursor;
+    }
+
+    pub modifier func takeText(): Option[list[int]] {
+        let text = this.copied;
+        this.copied = None;
+        return text;
+    }
+
+    ## The VNC servers that RDOUP was tried with copy text only.
+    pub func offerPicture(picture: Picture): void {}
+
+    pub func takePicture(): Option[Picture] {
+        return None;
+    }
+
+    ## VNC has no sound.
+    pub modifier func takeSound(): list[Sound] {
+        return [];
+    }
+
+    pub modifier func finish(): void {}
+}
+
+## A pointer's shape: its pixels, 4 bytes each with blue first, and a mask with a bit for each pixel that is drawn. The
+## rectangle's place is the pixel that points.
+func readCursor(payload: list[int], area: Area): CursorPicture {
+    let stride = (area.w + 7) // 8;
+    let mask = area.w * area.h * 4;
+    var pixels: list[int] = [];
+    for (y in 0..area.h) {
+        for (x in 0..area.w) {
+            let at = (y * area.w + x) * 4;
+            let drawn = (payload[mask + y * stride + x // 8] >> (7 - x % 8)) & 1;
+            pixels.push(if (drawn == 1) { rgb(payload[at + 2], payload[at + 1], payload[at]) } else { 0 });
+        }
+    }
+    return CursorPicture(width = area.w, height = area.h, hotX = area.x, hotY = area.y, pixels = pixels);
+}

@@ -1,0 +1,95 @@
+@mode(host.native)
+
+# app.keys: from the window's keyboard events to a remote computer's.
+#
+# Loup UI reports a key twice: `KeyDown` says which key it is, and a `Text` after it says what it typed, which depends
+# on the user's layout. A remote computer wants one press that carries both, and the release of that same press. So a
+# key that may type waits for its text, and what each held key was sent as is remembered until it goes up.
+
+from loup.ui.backend.contract import (KEY_SPACE, KEY_DELETE, KEY_UNIDENTIFIED, MOD_CTRL, MOD_ALT, MOD_META);
+from base.session import (Key, RemoteSession);
+from base.text import (codePoints);
+
+func mayType(code: int, mods: int): bool {
+    if ((mods & (MOD_CTRL | MOD_ALT | MOD_META)) != 0) {
+        return false;
+    }
+    return code == KEY_UNIDENTIFIED or (code >= KEY_SPACE and code < 256 and code != KEY_DELETE);
+}
+
+pub class Keyboard {
+    ## The keys held down, as they were sent.
+    var held: list[Key] = [];
+    ## The code of a key that went down and whose text has not come yet; -1 for none.
+    var waiting: int = -1;
+
+    pub modifier func down(session: RemoteSession, code: int, mods: int): void {
+        this.settle(session);
+        if (mayType(code, mods)) {
+            this.waiting = code;
+        } else {
+            this.press(session, Key(code = code, glyph = 0));
+        }
+    }
+
+    ## Text arrived: from the key that waits for it, or from an input method, which types with no key at all.
+    pub modifier func text(session: RemoteSession, data: list[int]): void {
+        for (glyph in codePoints(data)) {
+            if (glyph < 32 or glyph == KEY_DELETE) {
+                # a control character comes with its own key, which was sent
+                continue;
+            }
+            if (this.waiting >= 0) {
+                let code = this.waiting;
+                this.waiting = -1;
+                this.press(session, Key(code = code, glyph = glyph));
+            } else {
+                let typed = Key(code = KEY_UNIDENTIFIED, glyph = glyph);
+                session.key(typed, true);
+                session.key(typed, false);
+            }
+        }
+    }
+
+    pub modifier func up(session: RemoteSession, code: int): void {
+        this.settle(session);
+        var rest: list[Key] = [];
+        for (key in this.held) {
+            if (key.code == code) {
+                session.key(key, false);
+            } else {
+                rest.push(key);
+            }
+        }
+        this.held = rest;
+    }
+
+    ## Sends a key whose text did not come. Call it when the window's events for this moment are all read.
+    pub modifier func settle(session: RemoteSession): void {
+        if (this.waiting >= 0) {
+            let code = this.waiting;
+            this.waiting = -1;
+            this.press(session, Key(code = code, glyph = 0));
+        }
+    }
+
+    ## Lets every key go. The window has lost the keyboard and will not hear of their release.
+    pub modifier func releaseAll(session: RemoteSession): void {
+        this.settle(session);
+        for (key in this.held) {
+            session.key(key, false);
+        }
+        this.held = [];
+    }
+
+    modifier func press(session: RemoteSession, key: Key): void {
+        session.key(key, true);
+        for (known in this.held) {
+            if (known.code == key.code) {
+                # the key repeats: it is held already
+                return;
+            }
+        }
+        this.held.push(key);
+    }
+}

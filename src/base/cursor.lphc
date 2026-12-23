@@ -1,0 +1,52 @@
+@mode(host.native)
+
+# base.cursor: the shape of the remote computer's mouse pointer.
+#
+# A server sends the shape apart from the screen, so that the pointer can follow the user's hand without waiting for the
+# network.
+
+## A pixel that turns the colour under it into its opposite. Windows draws the pointer over text with these, and it can
+## then be seen on white and on black. No colour is negative.
+pub const INVERT: int = -1;
+
+## A pointer's picture, row by row from the top left. A pixel is 0xAARRGGBB, where the alpha is how much it covers, or
+## `INVERT`. A picture without pixels is a hidden pointer.
+pub struct CursorPicture {
+    pub width: int;
+    pub height: int;
+    ## The pixel that points.
+    pub hotX: int;
+    pub hotY: int;
+    pub pixels: list[int];
+}
+
+pub enum Cursor {
+    ## This computer's own arrow.
+    Arrow,
+    Picture(picture: CursorPicture),
+}
+
+pub const HIDDEN: CursorPicture = CursorPicture(width = 0, height = 0, hotX = 0, hotY = 0, pixels = []);
+
+## One channel of a pixel over another, `alpha` 255ths of it.
+func blend(over: int, under: int, alpha: int): int {
+    return (over * alpha + under * (255 - alpha) + 127) // 255;
+}
+
+## The opaque colour seen when a pointer's pixel lies over a pixel of the screen.
+pub func layOver(pixel: int, under: int): int {
+    if (pixel == INVERT) {
+        return under ^ 0xffffff;
+    }
+    let alpha = pixel >> 24;
+    if (alpha == 255) {
+        return pixel;
+    }
+    if (alpha == 0) {
+        return under;
+    }
+    let red = blend((pixel >> 16) & 255, (under >> 16) & 255, alpha);
+    let green = blend((pixel >> 8) & 255, (under >> 8) & 255, alpha);
+    let blue = blend(pixel & 255, under & 255, alpha);
+    return 0xff000000 | (red << 16) | (green << 8) | blue;
+}

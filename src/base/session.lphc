@@ -1,0 +1,75 @@
+@mode(host.native)
+
+# base.session: what every remote desktop protocol looks like to the rest of RDOUP.
+#
+# A session does no input or output of its own. The program gives it the bytes that arrived (`receive`), sends the
+# bytes it answers (`takeOutput`), and draws its `screen`. That keeps a protocol independent of sockets, windows and
+# operating systems, and a test can play the server with a list of bytes.
+
+from base.cursor import (Cursor);
+from base.framebuffer import (Framebuffer);
+from base.picture import (Picture);
+from base.sound import (Sound);
+
+## How far a session has come.
+pub enum Phase {
+    ## Working through the opening exchange; `step` says what is happening, for the title bar.
+    Opening(step: string),
+    ## Connected: the screen is live and input is accepted.
+    Running,
+    ## The server's certificate is not known. `fingerprint` is its SHA-256; the session waits for `trust`.
+    AskTrust(fingerprint: string),
+    ## Over, and why.
+    Closed(reason: string),
+}
+
+## What the user signs in with. Any part may be empty.
+pub struct Login {
+    pub user: string = "";
+    pub domain: string = "";
+    pub password: string = "";
+}
+
+## A key. `code` is one of `loup.ui`'s key codes (its KEY_* constants; ASCII for a printing key). `glyph` is the Unicode
+## character the key typed, or 0 when it typed none, as with Ctrl held.
+pub struct Key {
+    pub code: int;
+    pub glyph: int = 0;
+}
+
+## Mouse buttons held, as bits.
+pub const LEFT_BUTTON: int = 1;
+pub const RIGHT_BUTTON: int = 2;
+pub const MIDDLE_BUTTON: int = 4;
+
+pub interface RemoteSession {
+    ## Takes bytes from the server.
+    func receive(data: list[int]): void;
+    ## The bytes to send now, which this call removes from the session.
+    func takeOutput(): list[int];
+    func phase(): Phase;
+    func screen(): Framebuffer;
+    ## The remote computer's name, once known.
+    func title(): string;
+    ## The user's answer to `Phase.AskTrust`.
+    func trust(accepted: bool): void;
+    ## The mouse is at (`x`, `y`) on the remote screen with `buttons` held.
+    func pointer(x: int, y: int, buttons: int): void;
+    ## The wheel turned at (`x`, `y`): a positive count of notches is up, away from the user.
+    func wheel(x: int, y: int, notches: int): void;
+    func key(key: Key, down: bool): void;
+    ## The pointer's new shape, if it changed since the last call. It starts as `Cursor.Arrow`.
+    func takeCursor(): Option[Cursor];
+    ## Text was copied on this computer: UTF-8, with a line feed at the end of each line.
+    func offerText(text: list[int]): void;
+    ## Text copied on the remote computer since the last call, in the same form.
+    func takeText(): Option[list[int]];
+    ## A picture was copied on this computer. A protocol that cannot carry one does nothing.
+    func offerPicture(picture: Picture): void;
+    ## A picture copied on the remote computer since the last call.
+    func takePicture(): Option[Picture];
+    ## What the remote computer played since the last call.
+    func takeSound(): list[Sound];
+    ## The connection is over: lets go of what the session holds open.
+    func finish(): void;
+}

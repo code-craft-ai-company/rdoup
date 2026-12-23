@@ -1,0 +1,10 @@
+@mode(host.native)
+
+# base.picture: a picture on a clipboard, free of any file format.
+
+pub struct Picture {
+    pub width: int;
+    pub height: int;
+    ## Row by row from the top, 0xRRGGBB each.
+    pub pixels: list[int];
+}

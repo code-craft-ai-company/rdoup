@@ -1,0 +1,41 @@
+@mode(host.native)
+
+# legacy.rc4: the RC4 stream cipher. NTLM encrypts its session key and seals CredSSP messages with it.
+#
+# RC4 is broken. Here it always runs inside a TLS connection, which does the real protecting.
+
+## One RC4 key stream. `apply` continues where the last call stopped, as NTLM sealing needs.
+pub class Rc4 {
+    var box: list[int] = [];
+    var i: int = 0;
+    var j: int = 0;
+
+    new(key: list[int]) {
+        this.box = [];
+        for (n in 0..256) {
+            this.box.push(n);
+        }
+        var k = 0;
+        for (n in 0..256) {
+            k = (k + this.box[n] + key[n % key.len()]) & 255;
+            let kept = this.box[n];
+            this.box[n] = this.box[k];
+            this.box[k] = kept;
+        }
+    }
+
+    ## Encrypts or decrypts `data` (the same operation) with the next bytes of the stream.
+    pub modifier func apply(data: list[int]): list[int] {
+        var out: list[int] = [];
+        for (b in data) {
+            this.i = (this.i + 1) & 255;
+            let x = this.box[this.i];
+            this.j = (this.j + x) & 255;
+            let y = this.box[this.j];
+            this.box[this.i] = y;
+            this.box[this.j] = x;
+            out.push(b ^ this.box[(x + y) & 255]);
+        }
+        return out;
+    }
+}

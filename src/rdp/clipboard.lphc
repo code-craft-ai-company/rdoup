@@ -1,0 +1,239 @@
+@mode(host.native)
+
+# rdp.clipboard: text and pictures copied on one side and pasted on the other (MS-RDPECLIP).
+#
+# The clipboard has a channel of its own beside the screen's. Copying sends only a list of the formats on offer; the
+# data follows when the other side asks. RDOUP asks at once, because the local system may want it at any time. Of a copy
+# that is both text and a picture, such as a table of numbers, it takes the text.
+
+from base.picture import (Picture);
+from base.text import (codePoints, fromUtf16, toUtf16, toUtf8, withReturns, withoutReturns);
+from base.wire import (ProtocolError, Reader, Writer);
+from rdp.channel import (Channel, Pieces);
+from rdp.dib import (fromDib, toDib);
+
+const MONITOR_READY: int = 1;
+const FORMAT_LIST: int = 2;
+const FORMAT_LIST_ANSWER: int = 3;
+const DATA_REQUEST: int = 4;
+const DATA_ANSWER: int = 5;
+const CAPABILITIES: int = 7;
+
+const OK: int = 1;
+const FAILED: int = 2;
+
+const LONG_NAMES: int = 2;
+## The Windows clipboard's formats: a picture, and text in UTF-16.
+const BITMAP: int = 8;
+const UNICODE_TEXT: int = 13;
+const NO_FORMAT: int = 0;
+## The longest message, which leaves room for the largest picture at 32 bits a pixel.
+const LARGEST_MESSAGE: int = 36000000;
+## The largest picture, in pixels: a screen of 3840 by 2160 and a little more.
+pub const LARGEST_PICTURE: int = 8500000;
+
+let SPARE: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+## What a side has copied.
+enum Copied {
+    Nothing,
+    ## In UTF-8.
+    Words(text: list[int]),
+    Image(picture: Picture),
+}
+
+pub class ClipboardChannel implements Channel {
+    let pieces: Pieces;
+    ## Whether this computer's clipboard can hold a picture.
+    let pictures: bool;
+    var ready: bool = false;
+    ## Whether the server puts whole names in its lists of formats, or 32 bytes of each.
+    var longNames: bool = false;
+    var local: Copied = Copied.Nothing;
+    ## The format of the data that was asked for.
+    var asked: int = NO_FORMAT;
+    ## What came from the server and the program has not taken yet.
+    var remoteText: Option[list[int]] = None;
+    var remotePicture: Option[Picture] = None;
+
+    new(pictures: bool) {
+        this.pictures = pictures;
+        this.pieces = Pieces(LARGEST_MESSAGE);
+    }
+
+    ## The pieces to send on the channel.
+    pub modifier func takeOutput(): list[list[int]] {
+        var out: list[list[int]] = [];
+        safe {
+            out = this.pieces.takeOutput();
+        }
+        return out;
+    }
+
+    ## Text copied on the server since the last call.
+    pub modifier func takeText(): Option[list[int]] {
+        let text = this.remoteText;
+        this.remoteText = None;
+        return text;
+    }
+
+    ## A picture copied on the server since the last call.
+    pub modifier func takePicture(): Option[Picture] {
+        let picture = this.remotePicture;
+        this.remotePicture = None;
+        return picture;
+    }
+
+    ## Text was copied on this side.
+    pub modifier func offerText(text: list[int]): void {
+        this.offer(Copied.Words(text));
+    }
+
+    pub modifier func offerPicture(picture: Picture): void {
+        this.offer(Copied.Image(picture));
+    }
+
+    modifier func offer(copied: Copied): void {
+        this.local = copied;
+        if (this.ready) {
+            this.sendFormats();
+        }
+    }
+
+    ## Takes a piece of a message.
+    pub modifier func receive(piece: list[int]): void {
+        safe {
+            match this.pieces.add(piece) {
+                Some(message) => {
+                    this.readMessage(message);
+                },
+                None => {},
+            }
+        }
+    }
+
+    modifier func readMessage(message: list[int]): void {
+        let reader = Reader(message);
+        safe {
+            let kind = reader.u16le();
+            let flags = reader.u16le();
+            let content = reader.take(reader.u32le());
+            if (kind == CAPABILITIES) {
+                this.readCapabilities(content);
+            } else if (kind == MONITOR_READY) {
+                this.ready = true;
+                this.sendCapabilities();
+                this.sendFormats();
+            } else if (kind == FORMAT_LIST) {
+                this.send(FORMAT_LIST_ANSWER, OK, []);
+                this.asked = this.bestFormat(content);
+                if (this.asked != NO_FORMAT) {
+                    this.send(DATA_REQUEST, 0, [this.asked, 0, 0, 0]);
+                }
+            } else if (kind == DATA_REQUEST) {
+                this.answerRequest(Reader(content).u32le());
+            } else if (kind == DATA_ANSWER and (flags & OK) != 0) {
+                this.takeData(content);
+            }
+        }
+    }
+
+    modifier func takeData(content: list[int]): void {
+        if (this.asked == UNICODE_TEXT) {
+            this.remoteText = Some(toUtf8(withoutReturns(fromUtf16(content))));
+        } else if (this.asked == BITMAP) {
+            try {
+                this.remotePicture = Some(fromDib(content, LARGEST_PICTURE));
+            } catch (ProtocolError as problem) {
+                # a kind of picture that RDOUP does not know is not worth losing the connection for
+            }
+        }
+        this.asked = NO_FORMAT;
+    }
+
+    safe modifier func readCapabilities(content: list[int]): void {
+        let reader = Reader(content);
+        # one set, the general one: its type, its length and a version come first
+        reader.skip(12);
+        this.longNames = (reader.u32le() & LONG_NAMES) != 0;
+    }
+
+    modifier func sendCapabilities(): void {
+        this.send(CAPABILITIES, 0, [1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, LONG_NAMES, 0, 0, 0]);
+    }
+
+    ## Tells the server what this side has.
+    modifier func sendFormats(): void {
+        let format = match this.local {
+            Copied.Nothing => NO_FORMAT,
+            Copied.Words(text) => UNICODE_TEXT,
+            Copied.Image(picture) => BITMAP,
+        };
+        var content: list[int] = [];
+        if (format != NO_FORMAT) {
+            # the format's number and an empty name
+            content = [format, 0, 0, 0, 0, 0];
+            while (not this.longNames and content.len() < 36) {
+                content.push(0);
+            }
+        }
+        this.send(FORMAT_LIST, 0, content);
+    }
+
+    ## Which format to ask for, of a list of them.
+    func bestFormat(content: list[int]): int {
+        let reader = Reader(content);
+        var best = NO_FORMAT;
+        safe {
+            while (reader.remaining() >= 6) {
+                let format = reader.u32le();
+                if (format == UNICODE_TEXT) {
+                    return format;
+                }
+                if (format == BITMAP and this.pictures) {
+                    best = format;
+                }
+                if (this.longNames) {
+                    while (reader.remaining() >= 2 and reader.u16le() != 0) {}
+                } else {
+                    reader.skip(32);
+                }
+            }
+        }
+        return best;
+    }
+
+    modifier func answerRequest(format: int): void {
+        match this.local {
+            Copied.Words(text) => {
+                if (format == UNICODE_TEXT) {
+                    this.send(DATA_ANSWER, OK, toUtf16(withReturns(codePoints(text))) + [0, 0]);
+                    return;
+                }
+            },
+            Copied.Image(picture) => {
+                if (format == BITMAP) {
+                    # xrdp loses the last fourteen bytes
+                    this.send(DATA_ANSWER, OK, toDib(picture) + SPARE);
+                    return;
+                }
+            },
+            Copied.Nothing => {},
+        }
+        this.send(DATA_ANSWER, FAILED, []);
+    }
+
+    ## Queues a message.
+    modifier func send(kind: int, flags: int, content: list[int]): void {
+        let message = Writer();
+        safe {
+            message.u16le(kind);
+            message.u16le(flags);
+            message.u32le(content.len());
+            message.put(content);
+        }
+        safe {
+            this.pieces.send(message.bytes());
+        }
+    }
+}

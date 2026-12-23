@@ -1,0 +1,288 @@
+@mode(host.native)
+
+# base.png: PNG files (RFC 2083), the form in which programs on Linux copy pictures.
+#
+# A PNG file is a signature and a row of chunks. The picture's rows are filtered, which means that each byte is told
+# as its difference from a neighbour, and compressed together. Most rows of a screen repeat the row above, so the
+# writer always tells the difference from there.
+
+from base.deflate import (Deflater);
+from base.inflate import (Inflater);
+from base.picture import (Picture);
+from base.wire import (ProtocolError, Reader, Writer, utf8);
+
+let SIGNATURE: list[int] = [137, 80, 78, 71, 13, 10, 26, 10];
+const WHITE: int = 255;
+
+const GREY: int = 0;
+const RGB: int = 2;
+const PALETTE: int = 3;
+const GREY_ALPHA: int = 4;
+const RGB_ALPHA: int = 6;
+
+const FILTER_NONE: int = 0;
+const FILTER_LEFT: int = 1;
+const FILTER_UP: int = 2;
+const FILTER_AVERAGE: int = 3;
+const FILTER_PAETH: int = 4;
+
+## The checksum of a chunk, a table entry for each value of a byte.
+func crcTable(): list[int] {
+    var table: list[int] = [];
+    for (i in 0..256) {
+        var value = i;
+        for (bit in 0..8) {
+            value = if ((value & 1) == 1) { 0xedb88320 ^ (value >> 1) } else { value >> 1 };
+        }
+        table.push(value);
+    }
+    return table;
+}
+
+pub func crc32(data: list[int]): int {
+    let table = crcTable();
+    var crc = 0xffffffff;
+    for (byte in data) {
+        crc = table[(crc ^ byte) & 255] ^ (crc >> 8);
+    }
+    return crc ^ 0xffffffff;
+}
+
+safe func putChunk(target: Writer, name: string, content: list[int]): void {
+    let out = target;
+    out.u32be(content.len());
+    let named = utf8(name) + content;
+    out.put(named);
+    out.u32be(crc32(named));
+}
+
+pub func writePng(picture: Picture): list[int] {
+    let width = picture.width;
+    var rows: list[int] = [];
+    for (y in 0..picture.height) {
+        rows.push(FILTER_UP);
+        for (x in 0..width) {
+            let pixel = picture.pixels[y * width + x];
+            let above = if (y > 0) { picture.pixels[(y - 1) * width + x] } else { 0 };
+            rows.push(((pixel >> 16) - (above >> 16)) & 255);
+            rows.push(((pixel >> 8) - (above >> 8)) & 255);
+            rows.push((pixel - above) & 255);
+        }
+    }
+    let head = Writer();
+    let out = Writer();
+    safe {
+        head.u32be(width);
+        head.u32be(picture.height);
+        # eight bits for each colour; compression, filters and order as always
+        head.put([8, RGB, 0, 0, 0]);
+        out.put(SIGNATURE);
+        putChunk(out, "IHDR", head.bytes());
+        putChunk(out, "IDAT", Deflater(rows).finish());
+        putChunk(out, "IEND", []);
+    }
+    return out.bytes();
+}
+
+## What the first chunk says.
+struct PngHead {
+    width: int;
+    height: int;
+    ## Bits for each sample, and samples for each pixel.
+    depth: int;
+    colour: int;
+    samples: int;
+}
+
+func samplesOf(colour: int): int {
+    if (colour == GREY or colour == PALETTE) {
+        return 1;
+    }
+    if (colour == GREY_ALPHA) {
+        return 2;
+    }
+    if (colour == RGB) {
+        return 3;
+    }
+    if (colour == RGB_ALPHA) {
+        return 4;
+    }
+    throw ProtocolError("a PNG picture has an unknown kind of colour");
+}
+
+safe func readHead(content: list[int], largest: int): PngHead {
+    let reader = Reader(content);
+    let width = reader.u32be();
+    let height = reader.u32be();
+    let depth = reader.u8();
+    let colour = reader.u8();
+    reader.skip(2);
+    if (reader.u8() != 0) {
+        throw ProtocolError("a PNG picture is interlaced, which RDOUP does not read");
+    }
+    if (width == 0 or height == 0 or width > largest or height > largest or width * height > largest) {
+        throw ProtocolError("a PNG picture is empty or too large");
+    }
+    if (depth != 8 and depth != 16 and not (depth < 8 and (colour == GREY or colour == PALETTE))) {
+        throw ProtocolError("a PNG picture has an unknown depth");
+    }
+    return PngHead(width = width, height = height, depth = depth, colour = colour, samples = samplesOf(colour));
+}
+
+## Reads a PNG file of at most `largest` pixels. What is transparent in it is mixed with white.
+pub func readPng(file: list[int], largest: int): Picture {
+    let reader = Reader(file);
+    var head = PngHead(width = 0, height = 0, depth = 0, colour = 0, samples = 0);
+    var palette: list[int] = [];
+    var clear: list[int] = [];
+    var packed: list[int] = [];
+    safe {
+        if (file.len() < 8 or reader.take(8) != SIGNATURE) {
+            throw ProtocolError("this is not a PNG picture");
+        }
+        var more = true;
+        while (more) {
+            let size = reader.u32be();
+            let name = reader.take(4);
+            let content = reader.take(size);
+            # the checksum: a clipboard does not damage data
+            reader.skip(4);
+            if (name == utf8("IHDR")) {
+                head = readHead(content, largest);
+            } else if (name == utf8("PLTE")) {
+                palette = content;
+            } else if (name == utf8("tRNS")) {
+                clear = content;
+            } else if (name == utf8("IDAT")) {
+                for (byte in content) {
+                    packed.push(byte);
+                }
+            }
+            more = name != utf8("IEND");
+        }
+    }
+    if (head.width == 0) {
+        throw ProtocolError("a PNG picture has no head");
+    }
+    let rowSize = (head.width * head.samples * head.depth + 7) // 8;
+    let size = (rowSize + 1) * head.height;
+    let inflater = Inflater();
+    var data: list[int] = [];
+    safe {
+        data = inflater.inflate(packed, size);
+    }
+    if (data.len() < size) {
+        throw ProtocolError("a PNG picture ends too soon");
+    }
+    let rows = unfiltered(data, rowSize, head);
+    var pixels: list[int] = [];
+    for (y in 0..head.height) {
+        for (x in 0..head.width) {
+            pixels.push(pngColour(rows, y * rowSize, x, head, palette, clear));
+        }
+    }
+    return Picture(width = head.width, height = head.height, pixels = pixels);
+}
+
+## The bytes of all rows, with the neighbours added again.
+func unfiltered(data: list[int], rowSize: int, head: PngHead): list[int] {
+    # how far back the same sample of the pixel to the left is
+    let step = if (head.depth < 8) { 1 } else { head.samples * head.depth // 8 };
+    var out: list[int] = [];
+    for (y in 0..head.height) {
+        let begin = y * (rowSize + 1);
+        let filter = data[begin];
+        let start = y * rowSize;
+        for (i in 0..rowSize) {
+            let left = if (i >= step) { out[start + i - step] } else { 0 };
+            let up = if (y > 0) { out[start + i - rowSize] } else { 0 };
+            let corner = if (y > 0 and i >= step) { out[start + i - rowSize - step] } else { 0 };
+            out.push((data[begin + 1 + i] + guessOf(filter, left, up, corner)) & 255);
+        }
+    }
+    return out;
+}
+
+## What a filter takes a byte to be, from its neighbours.
+func guessOf(filter: int, left: int, up: int, corner: int): int {
+    if (filter == FILTER_NONE) {
+        return 0;
+    }
+    if (filter == FILTER_LEFT) {
+        return left;
+    }
+    if (filter == FILTER_UP) {
+        return up;
+    }
+    if (filter == FILTER_AVERAGE) {
+        return (left + up) // 2;
+    }
+    if (filter == FILTER_PAETH) {
+        return nearest(left, up, corner);
+    }
+    throw ProtocolError("a PNG picture has an unknown filter");
+}
+
+## Paeth's guess: whichever neighbour is nearest to left + up - corner.
+func nearest(left: int, up: int, corner: int): int {
+    let guess = left + up - corner;
+    let toLeft = distanceBetween(guess, left);
+    let toUp = distanceBetween(guess, up);
+    let toCorner = distanceBetween(guess, corner);
+    if (toLeft <= toUp and toLeft <= toCorner) {
+        return left;
+    }
+    return if (toUp <= toCorner) { up } else { corner };
+}
+
+func distanceBetween(a: int, b: int): int {
+    return if (a < b) { b - a } else { a - b };
+}
+
+## Sample `index` of a row, from 0 to 255; of a palette's picture, the number of the colour.
+func sampleAt(rows: list[int], row: int, index: int, head: PngHead): int {
+    if (head.depth == 8) {
+        return rows[row + index];
+    }
+    if (head.depth == 16) {
+        # the high byte is enough
+        return rows[row + index * 2];
+    }
+    let bit = index * head.depth;
+    let most = (1 << head.depth) - 1;
+    let value = (rows[row + bit // 8] >> (8 - head.depth - bit % 8)) & most;
+    return if (head.colour == PALETTE) { value } else { value * 255 // most };
+}
+
+func pngColour(rows: list[int], row: int, x: int, head: PngHead, palette: list[int], clear: list[int]): int {
+    let at = x * head.samples;
+    let first = sampleAt(rows, row, at, head);
+    if (head.colour == GREY) {
+        return first * 0x010101;
+    }
+    if (head.colour == GREY_ALPHA) {
+        return onWhite(first, first, first, sampleAt(rows, row, at + 1, head));
+    }
+    if (head.colour == PALETTE) {
+        if (first * 3 + 2 >= palette.len()) {
+            throw ProtocolError("a PNG picture uses a colour that it does not have");
+        }
+        let alpha = if (first < clear.len()) { clear[first] } else { 255 };
+        return onWhite(palette[first * 3], palette[first * 3 + 1], palette[first * 3 + 2], alpha);
+    }
+    let green = sampleAt(rows, row, at + 1, head);
+    let blue = sampleAt(rows, row, at + 2, head);
+    let alpha = if (head.colour == RGB_ALPHA) { sampleAt(rows, row, at + 3, head) } else { 255 };
+    return onWhite(first, green, blue, alpha);
+}
+
+func onWhite(red: int, green: int, blue: int, alpha: int): int {
+    if (alpha == 255) {
+        return (red << 16) | (green << 8) | blue;
+    }
+    let rest = WHITE * (255 - alpha);
+    let r = (red * alpha + rest) // 255;
+    let g = (green * alpha + rest) // 255;
+    let b = (blue * alpha + rest) // 255;
+    return (r << 16) | (g << 8) | b;
+}

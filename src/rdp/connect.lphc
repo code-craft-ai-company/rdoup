@@ -1,0 +1,276 @@
+@mode(host.native)
+
+# rdp.connect: the messages that open a Remote Desktop connection (MS-RDPBCGR sections 1.3.1.1 and 2.2.1).
+#
+# The protocol is a pile of older ones. TPKT marks where a message ends; X.224 carries it; MCS (T.125) shares the
+# connection between channels, of which RDOUP uses one; and GCC (T.124) wraps the first exchange of settings. The
+# functions here make the client's messages and read the server's.
+
+from base.text import (utf16);
+from base.wire import (ProtocolError, Reader, Writer, utf8);
+from rdp.der import (OCTETS, element, find, integer, wrapped);
+
+## Ways to protect the connection, as bits: TLS alone, and TLS with CredSSP.
+pub const PROTOCOL_TLS: int = 1;
+pub const PROTOCOL_HYBRID: int = 2;
+
+## MCS numbers its users from here.
+const FIRST_USER: int = 1001;
+const CORE_DATA: int = 0xc001;
+const SECURITY_DATA: int = 0xc002;
+const NETWORK_DATA: int = 0xc003;
+const SERVER_NETWORK: int = 0x0c03;
+const RDP_10: int = 0x00080005;
+const US_KEYBOARD: int = 0x0409;
+const ENHANCED_KEYBOARD: int = 4;
+
+const SUPPORTS_ERROR_INFO: int = 0x0001;
+const WANTS_32_BITS: int = 0x0002;
+
+## A message in its outermost frame.
+pub func tpkt(content: list[int]): list[int] {
+    let size = content.len() + 4;
+    return [3, 0, size >> 8, size & 255] + content;
+}
+
+## A message in X.224's data frame, which is what follows once the connection is open.
+pub func dataFrame(content: list[int]): list[int] {
+    return tpkt([2, 0xf0, 0x80] + content);
+}
+
+## The first message: who is calling, and how the connection may be protected.
+pub func connectionRequest(user: string): list[int] {
+    let cookie = utf8(i"Cookie: mstshash={$ if (user.len() > 0) { user } else { "rdoup" } $}\r\n");
+    let wishes = [1, 0, 8, 0, PROTOCOL_TLS | PROTOCOL_HYBRID, 0, 0, 0];
+    let body = [0xe0, 0, 0, 0, 0, 0] + cookie + wishes;
+    return tpkt([body.len()] + body);
+}
+
+## The protection that the server chose, from the content of its first message.
+pub func readConfirm(content: list[int]): int {
+    if (content.len() < 7 or content[1] != 0xd0) {
+        throw ProtocolError("the server does not speak Remote Desktop");
+    }
+    if (content.len() < 15) {
+        throw ProtocolError("the server only offers Remote Desktop's old encryption, which is not safe");
+    }
+    let answer = content[11];
+    if (content[7] == 3) {
+        if (answer == 5) {
+            throw ProtocolError("the server asks for Network Level Authentication in a form RDOUP does not have");
+        }
+        throw ProtocolError(i"the server refused the connection (negotiation code {$ answer $})");
+    }
+    if (answer != PROTOCOL_TLS and answer != PROTOCOL_HYBRID) {
+        throw ProtocolError("the server only offers Remote Desktop's old encryption, which is not safe");
+    }
+    return answer;
+}
+
+## MCS's limits: how many channels, users and tokens there may be, and how large a message.
+func limits(channels: int, users: int, tokens: int, largest: int): list[int] {
+    let numbers = [channels, users, tokens, 1, 0, 1, largest, 2];
+    var content: list[int] = [];
+    for (number in numbers) {
+        content = content + integer(number);
+    }
+    return element(0x30, content);
+}
+
+## Text in a field of `size` bytes, filled up with zeros. The last character is always a zero.
+safe func putFixed(target: Writer, text: string, size: int): void {
+    let out = target;
+    let data = utf16(text);
+    let length = if (data.len() > size - 2) { size - 2 } else { data.len() };
+    let kept: list[int] = data.slice(0, length);
+    out.put(kept);
+    out.zeros(size - length);
+}
+
+## What the client is and wants: the screen's size and depth, the keyboard.
+func coreData(width: int, height: int, protocol: int): list[int] {
+    let out = Writer();
+    safe {
+        out.u32le(RDP_10);
+        out.u16le(width);
+        out.u16le(height);
+        # an 8-bit screen, for servers that stop reading here; the real depth is below
+        out.u16le(0xca01);
+        out.u16le(0xaa03);
+        out.u32le(US_KEYBOARD);
+        # the client's build number
+        out.u32le(19041);
+        putFixed(out, "RDOUP", 32);
+        out.u32le(ENHANCED_KEYBOARD);
+        out.u32le(0);
+        # function keys
+        out.u32le(12);
+        # no input method
+        out.zeros(64);
+        out.u16le(0xca01);
+        out.u16le(1);
+        out.u32le(0);
+        # 24 bits; the flag below turns them into 32
+        out.u16le(24);
+        # depths the client can show: 15, 16, 24 and 32
+        out.u16le(0x000f);
+        out.u16le(SUPPORTS_ERROR_INFO | WANTS_32_BITS);
+        # no product ID; the kind of network, unknown
+        out.zeros(64);
+        out.zeros(2);
+        out.u32le(protocol);
+    }
+    return block(CORE_DATA, out.bytes());
+}
+
+## A block of settings: a type and a length, which counts its own four bytes.
+func block(kind: int, content: list[int]): list[int] {
+    let size = content.len() + 4;
+    return [kind & 255, kind >> 8, size & 255, size >> 8] + content;
+}
+
+## A length in PER, the encoding of GCC and of MCS after its first exchange.
+func perLength(size: int): list[int] {
+    return if (size < 128) { [size] } else { [0x80 | (size >> 8), size & 255] };
+}
+
+## Passes over a length in PER, one or two bytes.
+safe func skipPerLength(source: Reader): void {
+    let input = source;
+    if (input.u8() >= 128) {
+        input.skip(1);
+    }
+}
+
+## Asks for the channels besides the screen's, by their fixed names of at most seven letters. The last number for each
+## holds its options: set it up, encrypt it, and give each piece the flag that `rdp.channel` sends.
+func networkData(names: list[string]): list[int] {
+    let out = Writer();
+    safe {
+        out.u32le(names.len());
+        for (name in names) {
+            let letters = utf8(name);
+            out.put(letters);
+            out.zeros(8 - letters.len());
+            out.u32le(0xc0200000);
+        }
+    }
+    return block(NETWORK_DATA, out.bytes());
+}
+
+## The settings, wrapped in GCC's conference request and MCS's first message. `channels` are the names of the channels
+## besides the screen's.
+pub func settingsRequest(width: int, height: int, protocol: int, channels: list[string]): list[int] {
+    # no encryption of Remote Desktop's own: TLS does it
+    let settings = coreData(width, height, protocol) + block(SECURITY_DATA, [0, 0, 0, 0, 0, 0, 0, 0])
+        + networkData(channels);
+    let request = [0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xc0, 0x00] + utf8("Duca") + perLength(settings.len()) + settings;
+    # an object identifier: GCC, version 1
+    let conference = [0x00, 0x05, 0x00, 0x14, 0x7c, 0x00, 0x01] + perLength(request.len()) + request;
+    let content = element(OCTETS, [1]) + element(OCTETS, [1]) + element(1, [255]) + limits(34, 2, 0, 65535)
+        + limits(1, 1, 1, 1056) + limits(65535, 64535, 65535, 65535) + element(OCTETS, conference);
+    return wrapped([0x7f, 0x65], content);
+}
+
+## The numbers of the channels, from the server's settings: the one for the screen and the input, then those the client
+## asked for, in the same order. One that the server does not have is 0.
+pub func readSettings(content: list[int]): list[int] {
+    if (content.len() < 4 or content[0] != 0x7f or content[1] != 0x66) {
+        throw ProtocolError("the server's settings are not in the right form");
+    }
+    # after the two-byte tag: a result, a number and the limits, then the conference answer
+    let answer = find(content, 1).content;
+    let result = find(answer, 0);
+    if (result.content != [0]) {
+        throw ProtocolError("the server refused the settings");
+    }
+    let called = find(answer, result.next);
+    let bounds = find(answer, called.next);
+    let conference = find(answer, bounds.next).content;
+    let input = Reader(conference);
+    var channels: list[int] = [];
+    safe {
+        # GCC's object identifier and a length; the conference's details, up to the key "McDn", and a length
+        input.skip(7);
+        skipPerLength(input);
+        input.skip(13);
+        skipPerLength(input);
+        while (input.remaining() >= 4) {
+            let kind = input.u16le();
+            let size = input.u16le() - 4;
+            let part = Reader(input.take(if (size > 0) { size } else { 0 }));
+            if (kind == SERVER_NETWORK) {
+                channels.push(part.u16le());
+                for (i in 0..part.u16le()) {
+                    channels.push(part.u16le());
+                }
+            }
+        }
+    }
+    if (channels.len() == 0) {
+        throw ProtocolError("the server named no channel for the screen");
+    }
+    return channels;
+}
+
+## MCS's small messages.
+pub func erectDomain(): list[int] {
+    return [0x04, 1, 0, 1, 0];
+}
+
+pub func attachUser(): list[int] {
+    return [0x28];
+}
+
+pub func joinChannel(user: int, channel: int): list[int] {
+    return [0x38, (user - FIRST_USER) >> 8, (user - FIRST_USER) & 255, channel >> 8, channel & 255];
+}
+
+## The user number the server gave.
+pub func readAttached(content: list[int]): int {
+    if (content.len() < 4 or (content[0] >> 2) != 11 or content[1] != 0) {
+        throw ProtocolError("the server has no room for another user");
+    }
+    return ((content[2] << 8) | content[3]) + FIRST_USER;
+}
+
+pub func checkJoined(content: list[int]): void {
+    if (content.len() < 2 or (content[0] >> 2) != 15 or content[1] != 0) {
+        throw ProtocolError("the server refused a channel");
+    }
+}
+
+## Data for a channel.
+pub func sendTo(user: int, channel: int, data: list[int]): list[int] {
+    let head = [0x64, (user - FIRST_USER) >> 8, (user - FIRST_USER) & 255, channel >> 8, channel & 255, 0x70];
+    return head + perLength(data.len()) + data;
+}
+
+## Data that the server sent on a channel.
+pub struct Sent {
+    pub channel: int;
+    pub data: list[int];
+}
+
+## Reads what the server sent; `None` when it says goodbye.
+pub func readSent(content: list[int]): Option[Sent] {
+    let input = Reader(content);
+    var channel = 0;
+    var data: list[int] = [];
+    safe {
+        let kind = input.u8() >> 2;
+        if (kind == 8) {
+            return None;
+        }
+        if (kind != 26) {
+            throw ProtocolError(i"the server sent a message of an unknown kind ({$ kind $})");
+        }
+        # who sent it, the channel, and its priority
+        input.skip(2);
+        channel = input.u16be();
+        input.skip(1);
+        skipPerLength(input);
+        data = input.rest();
+    }
+    return Some(Sent(channel = channel, data = data));
+}

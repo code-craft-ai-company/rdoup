@@ -79,9 +79,12 @@ a picture, which shows whether a server and RDOUP understand each other.
 
 Read `src/base` first; the rest builds on it.
 
+The program is compiled to machine code, so its modules are `.lphc` files with `@mode(host.native)`. The tests are `.lpscr`
+files, because `loup test` runs only those.
+
 | Folder | What it holds |
 |---|---|
-| `src/base` | What a session is (`session.loup`), the remote screen, pointer shapes, byte readers and writers, text encodings, compression, PNG pictures, and what a session may ask of this computer |
+| `src/base` | What a session is (`session.lphc`), the remote screen, pointer shapes, byte readers and writers, text encodings, compression, PNG pictures, and what a session may ask of this computer |
 | `src/vnc` | VNC: the session, the sign-ins, the ZRLE pictures, key names |
 | `src/rdp` | Remote Desktop: the session, the opening messages, NTLM and CredSSP, two kinds of compressed pictures, pointer shapes, the clipboard, sound, the shared folder, licences |
 | `src/tls` | A client for TLS 1.3 and 1.2, for Remote Desktop |

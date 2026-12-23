@@ -1,0 +1,63 @@
+@mode(host.native)
+
+# base.queue: bytes that arrived and are not read yet.
+#
+# A network hands over bytes in pieces of any size. A protocol asks `has(n)` before it reads, and when the answer is
+# no it returns and tries again after the next piece.
+
+from base.wire import (ProtocolError);
+
+const COMPACT_AT: int = 65536;
+
+pub class ByteQueue {
+    var data: list[int] = [];
+    var at: int = 0;
+
+    pub func available(): int {
+        return this.data.len() - this.at;
+    }
+
+    pub func has(n: int): bool {
+        return this.available() >= n;
+    }
+
+    pub modifier func put(bytes: list[int]): void {
+        # drop what was read, once it is worth the copy
+        if (this.at == this.data.len()) {
+            this.data = [];
+            this.at = 0;
+        } else if (this.at > COMPACT_AT and this.at * 2 > this.data.len()) {
+            this.data = this.data.slice(this.at, this.data.len());
+            this.at = 0;
+        }
+        for (b in bytes) {
+            this.data.push(b);
+        }
+    }
+
+    ## The byte `offset` places ahead, left in the queue.
+    pub func peek(offset: int): int {
+        return this.data[this.at + offset];
+    }
+
+    pub func peekU16be(offset: int): int {
+        return (this.peek(offset) << 8) | this.peek(offset + 1);
+    }
+
+    pub func peekU32be(offset: int): int {
+        return (this.peekU16be(offset) << 16) | this.peekU16be(offset + 2);
+    }
+
+    pub modifier func take(n: int): list[int] {
+        if (not this.has(n)) {
+            throw ProtocolError(i"read of {$ n $} bytes with {$ this.available() $} waiting");
+        }
+        let part = this.data.slice(this.at, this.at + n);
+        this.at = this.at + n;
+        return part;
+    }
+
+    pub modifier func takeAll(): list[int] {
+        return this.take(this.available());
+    }
+}

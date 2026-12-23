@@ -1,0 +1,148 @@
+@mode(host.native)
+
+# base.framebuffer: the remote screen as this program knows it.
+#
+# A protocol session writes decoded pixels here and the window reads them. The two never meet directly, so a session
+# runs in a test with no window, and the window draws any protocol the same way.
+
+## An axis-aligned rectangle of pixels.
+pub struct Area {
+    pub x: int;
+    pub y: int;
+    pub w: int;
+    pub h: int;
+
+    pub func isEmpty(): bool {
+        return this.w <= 0 or this.h <= 0;
+    }
+
+    ## The smallest rectangle that covers this one and `other`.
+    pub func union(other: Area): Area {
+        if (this.isEmpty()) {
+            return other;
+        }
+        if (other.isEmpty()) {
+            return this;
+        }
+        let left = if (this.x < other.x) { this.x } else { other.x };
+        let top = if (this.y < other.y) { this.y } else { other.y };
+        let right = if (this.x + this.w > other.x + other.w) { this.x + this.w } else { other.x + other.w };
+        let bottom = if (this.y + this.h > other.y + other.h) { this.y + this.h } else { other.y + other.h };
+        return Area(x = left, y = top, w = right - left, h = bottom - top);
+    }
+}
+
+## The largest side a server may announce. It bounds what a hostile size can make this program allocate.
+pub const MAX_SIDE: int = 16384;
+const MAX_PIXELS: int = 67108864;
+
+pub const BLACK: int = 0xff000000;
+
+## An opaque pixel, 0xAARRGGBB: the layout Loup UI's canvas takes.
+pub func rgb(r: int, g: int, b: int): int {
+    return BLACK | (r << 16) | (g << 8) | b;
+}
+
+## The pixels, row by row from the top left, and the area changed since the window last looked.
+##
+## Writes outside the screen are clipped: a server's rectangle is untrusted input.
+pub class Framebuffer {
+    var pixels: list[int] = [];
+    var wide: int = 0;
+    var high: int = 0;
+    var dirty: Area = Area(x = 0, y = 0, w = 0, h = 0);
+    ## Counts the resizes, so a window can tell that its scale must be worked out again.
+    var generation: int = 0;
+
+    pub func width(): int {
+        return this.wide;
+    }
+
+    pub func height(): int {
+        return this.high;
+    }
+
+    pub func resizes(): int {
+        return this.generation;
+    }
+
+    pub func pixel(x: int, y: int): int {
+        return this.pixels[y * this.wide + x];
+    }
+
+    ## Makes the screen `w` by `h`, all black. Throws `ValueError` for a size no real screen has.
+    pub modifier func resize(w: int, h: int): void {
+        if (w < 1 or h < 1 or w > MAX_SIDE or h > MAX_SIDE or w * h > MAX_PIXELS) {
+            throw ValueError(i"the server announced an impossible screen size: {$ w $} x {$ h $}");
+        }
+        var fresh: list[int] = [];
+        for (i in 0..w * h) {
+            fresh.push(BLACK);
+        }
+        this.pixels = fresh;
+        this.wide = w;
+        this.high = h;
+        this.generation = this.generation + 1;
+        this.dirty = Area(x = 0, y = 0, w = w, h = h);
+    }
+
+    ## `area` cut down to the part that is on the screen.
+    func clip(area: Area): Area {
+        let left = if (area.x < 0) { 0 } else { area.x };
+        let top = if (area.y < 0) { 0 } else { area.y };
+        let right = if (area.x + area.w > this.wide) { this.wide } else { area.x + area.w };
+        let bottom = if (area.y + area.h > this.high) { this.high } else { area.y + area.h };
+        return Area(x = left, y = top, w = right - left, h = bottom - top);
+    }
+
+    ## Records that `area` changed.
+    pub modifier func touch(area: Area): void {
+        this.dirty = this.dirty.union(this.clip(area));
+    }
+
+    ## The area changed since the last call, which this call clears.
+    pub modifier func takeDirty(): Area {
+        let area = this.dirty;
+        this.dirty = Area(x = 0, y = 0, w = 0, h = 0);
+        return area;
+    }
+
+    ## Sets one pixel. It does not mark the area dirty: a decoder calls `touch` once for a whole rectangle.
+    pub modifier func put(x: int, y: int, colour: int): void {
+        if (x >= 0 and y >= 0 and x < this.wide and y < this.high) {
+            this.pixels[y * this.wide + x] = colour;
+        }
+    }
+
+    pub modifier func fill(area: Area, colour: int): void {
+        let part = this.clip(area);
+        for (y in part.y..part.y + part.h) {
+            let row = y * this.wide;
+            for (x in part.x..part.x + part.w) {
+                this.pixels[row + x] = colour;
+            }
+        }
+    }
+
+    ## Copies the pixels at (`fromX`, `fromY`) to `to`. The two may overlap, as they do when a window scrolls, so
+    ## the copy runs away from the overlap.
+    pub modifier func copy(fromX: int, fromY: int, to: Area): void {
+        if (fromX < 0 or fromY < 0 or fromX + to.w > this.wide or fromY + to.h > this.high) {
+            return;
+        }
+        if (to.x < 0 or to.y < 0 or to.x + to.w > this.wide or to.y + to.h > this.high) {
+            return;
+        }
+        let up = to.y < fromY or (to.y == fromY and to.x < fromX);
+        for (i in 0..to.h) {
+            let line = if (up) { i } else { to.h - 1 - i };
+            let source = (fromY + line) * this.wide + fromX;
+            let target = (to.y + line) * this.wide + to.x;
+            for (k in 0..to.w) {
+                let column = if (up) { k } else { to.w - 1 - k };
+                this.pixels[target + column] = this.pixels[source + column];
+            }
+        }
+        this.touch(to);
+    }
+}

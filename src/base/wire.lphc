@@ -1,0 +1,210 @@
+@mode(host.native)
+
+# base.wire: reading and writing the byte layouts of network protocols.
+#
+# A byte string is a `list[int]` of values 0..255, the shape `loup.crypto` uses too, so a protocol message can go
+# straight into a hash or a cipher. RFB (VNC) is big-endian and most of RDP is little-endian, so both orders are here,
+# named by suffix: `u16be`, `u16le`.
+
+## Raised when a peer sends something its protocol does not allow.
+pub class ProtocolError : Exception {}
+
+## Reads a byte string from front to back. Every read past the end throws `ProtocolError`: a short message from the
+## network is an error in the message, never an index error in this program.
+pub class Reader {
+    let data: list[int];
+    var at: int;
+    let end: int;
+
+    new(data: list[int], start: int = 0) {
+        this.data = data;
+        this.at = start;
+        this.end = data.len();
+    }
+
+    pub func position(): int {
+        return this.at;
+    }
+
+    pub func remaining(): int {
+        return this.end - this.at;
+    }
+
+    func need(n: int): void {
+        if (n < 0 or n > this.end - this.at) {
+            throw ProtocolError(i"message is short: wanted {$ n $} more bytes, {$ this.end - this.at $} left");
+        }
+    }
+
+    pub modifier func skip(n: int): void {
+        this.need(n);
+        this.at = this.at + n;
+    }
+
+    pub modifier func u8(): int {
+        this.need(1);
+        let v = this.data[this.at];
+        this.at = this.at + 1;
+        return v;
+    }
+
+    pub modifier func u16be(): int {
+        this.need(2);
+        let v = (this.data[this.at] << 8) | this.data[this.at + 1];
+        this.at = this.at + 2;
+        return v;
+    }
+
+    pub modifier func u16le(): int {
+        this.need(2);
+        let v = this.data[this.at] | (this.data[this.at + 1] << 8);
+        this.at = this.at + 2;
+        return v;
+    }
+
+    pub modifier func u32be(): int {
+        let high = this.u16be();
+        return (high << 16) | this.u16be();
+    }
+
+    pub modifier func u32le(): int {
+        let low = this.u16le();
+        return low | (this.u16le() << 16);
+    }
+
+    ## A signed 32-bit big-endian integer (an RFB encoding number).
+    pub modifier func i32be(): int {
+        let v = this.u32be();
+        if (v >= 2147483648) {
+            return v - 4294967296;
+        }
+        return v;
+    }
+
+    pub modifier func take(n: int): list[int] {
+        this.need(n);
+        let part = this.data.slice(this.at, this.at + n);
+        this.at = this.at + n;
+        return part;
+    }
+
+    pub modifier func rest(): list[int] {
+        return this.take(this.remaining());
+    }
+}
+
+## Builds a byte string.
+pub class Writer {
+    var out: list[int] = [];
+
+    pub func bytes(): list[int] {
+        return this.out;
+    }
+
+    pub func len(): int {
+        return this.out.len();
+    }
+
+    pub modifier func u8(v: int): void {
+        this.out.push(v & 255);
+    }
+
+    pub modifier func u16be(v: int): void {
+        this.out.push((v >> 8) & 255);
+        this.out.push(v & 255);
+    }
+
+    pub modifier func u16le(v: int): void {
+        this.out.push(v & 255);
+        this.out.push((v >> 8) & 255);
+    }
+
+    pub modifier func u32be(v: int): void {
+        this.u16be((v >> 16) & 65535);
+        this.u16be(v & 65535);
+    }
+
+    pub modifier func u32le(v: int): void {
+        this.u16le(v & 65535);
+        this.u16le((v >> 16) & 65535);
+    }
+
+    pub modifier func put(bytes: list[int]): void {
+        for (b in bytes) {
+            this.out.push(b);
+        }
+    }
+
+    pub modifier func zeros(n: int): void {
+        for (i in 0..n) {
+            this.out.push(0);
+        }
+    }
+
+    ## Overwrites two bytes written earlier, for a length known only once the message is complete.
+    pub modifier func patchU16be(at: int, v: int): void {
+        this.out[at] = (v >> 8) & 255;
+        this.out[at + 1] = v & 255;
+    }
+}
+
+## The UTF-8 bytes of `text`.
+pub func utf8(text: string): list[int] {
+    var out: list[int] = [];
+    for (i in 0..text.byteLength()) {
+        out.push(text.byteAt(i));
+    }
+    return out;
+}
+
+const HEX: string = "0123456789abcdef";
+
+## `bytes` as lower-case hexadecimal digits.
+pub func toHex(bytes: list[int]): string {
+    var out = "";
+    for (b in bytes) {
+        out = out + HEX.slice(b >> 4, (b >> 4) + 1) + HEX.slice(b & 15, (b & 15) + 1);
+    }
+    return out;
+}
+
+func hexDigit(c: int): int {
+    if (c >= 48 and c <= 57) {
+        return c - 48;
+    }
+    if (c >= 97 and c <= 102) {
+        return c - 87;
+    }
+    if (c >= 65 and c <= 70) {
+        return c - 55;
+    }
+    throw ValueError("not a hexadecimal digit");
+}
+
+## The bytes that hexadecimal `text` spells. Spaces are ignored, so a test can group digits.
+pub func fromHex(text: string): list[int] {
+    let digits = text.replace(" ", "");
+    var out: list[int] = [];
+    var i = 0;
+    while (i + 1 < digits.byteLength()) {
+        out.push(hexDigit(digits.byteAt(i)) * 16 + hexDigit(digits.byteAt(i + 1)));
+        i = i + 2;
+    }
+    return out;
+}
+
+const ASCII: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+## `bytes` as printable ASCII; any other byte becomes `?`. For names and error texts a server sends: showing them this
+## way cannot smuggle control characters into a terminal.
+pub func printable(bytes: list[int]): string {
+    var out = "";
+    for (b in bytes) {
+        if (b >= 32 and b < 127) {
+            out = out + ASCII.slice(b - 32, b - 31);
+        } else {
+            out = out + "?";
+        }
+    }
+    return out;
+}
