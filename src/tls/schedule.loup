@@ -1,0 +1,138 @@
+@mode(host.dual)
+
+# tls.schedule: how TLS 1.3 makes its keys (RFC 8446 section 7.1).
+#
+# One secret leads to the next: the agreed secret is mixed in once, then each direction gets a secret for the handshake
+# and another for the data. A secret is bound to everything that was said before it, so both sides have the same keys
+# only if they saw the same messages.
+
+from base.wire import (Writer, utf8);
+from loup.crypto.hash.sha256 import (sha256);
+from loup.crypto.hash.sha512 import (sha384);
+from loup.crypto.kdf.hkdf import (hkdfExpand, hkdfExtract);
+from loup.crypto.mac.hmac import (hmacSha256, hmacSha384);
+
+const NONCE_SIZE: int = 12;
+
+## The keys of one direction.
+pub struct DirectionKeys {
+    pub key: list[int];
+    pub nonce: list[int];
+}
+
+pub class Schedule {
+    ## Whether it works with SHA-384 and AES-256, or with SHA-256 and AES-128.
+    let strong: bool;
+    ## The secret of the present stage.
+    var stage: list[int];
+    var client: list[int] = [];
+    var server: list[int] = [];
+
+    ## Starts from the secret that both sides arrived at.
+    new(strong: bool, agreed: list[int]) {
+        this.strong = strong;
+        let zeros = zeroBytes(hashSize(strong));
+        # the first stage would hold a key from an earlier connection, which this client never has
+        let early = extract(strong, zeros, zeros);
+        this.stage = extract(strong, deriveSecret(strong, early, "derived", []), agreed);
+    }
+
+    ## The secrets of the handshake, after the two hellos.
+    pub modifier func startHandshake(transcript: list[int]): void {
+        this.client = deriveSecret(this.strong, this.stage, "c hs traffic", transcript);
+        this.server = deriveSecret(this.strong, this.stage, "s hs traffic", transcript);
+    }
+
+    ## The secrets of the data, after the server's last message.
+    pub modifier func startData(transcript: list[int]): void {
+        let zeros = zeroBytes(hashSize(this.strong));
+        this.stage = extract(this.strong, deriveSecret(this.strong, this.stage, "derived", []), zeros);
+        this.client = deriveSecret(this.strong, this.stage, "c ap traffic", transcript);
+        this.server = deriveSecret(this.strong, this.stage, "s ap traffic", transcript);
+        this.stage = [];
+    }
+
+    ## New keys for the server's direction, or for the client's, made from the old ones.
+    pub modifier func renewServer(): void {
+        this.server = expandLabel(this.strong, this.server, "traffic upd", [], hashSize(this.strong));
+    }
+
+    pub modifier func renewClient(): void {
+        this.client = expandLabel(this.strong, this.client, "traffic upd", [], hashSize(this.strong));
+    }
+
+    pub func serverKeys(): DirectionKeys {
+        return keysOf(this.strong, this.server);
+    }
+
+    pub func clientKeys(): DirectionKeys {
+        return keysOf(this.strong, this.client);
+    }
+
+    ## The proof in the server's `Finished`: it knows the secret, and it saw `transcript`.
+    pub func serverProof(transcript: list[int]): list[int] {
+        return prove(this.strong, this.server, transcript);
+    }
+
+    ## The proof in the client's.
+    pub func clientProof(transcript: list[int]): list[int] {
+        return prove(this.strong, this.client, transcript);
+    }
+}
+
+pub func hashSize(strong: bool): int {
+    return if (strong) { 48 } else { 32 };
+}
+
+pub func hashOf(strong: bool, data: list[int]): list[int] {
+    return if (strong) { sha384(data) } else { sha256(data) };
+}
+
+func zeroBytes(count: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..count) {
+        out.push(0);
+    }
+    return out;
+}
+
+func mac(strong: bool, key: list[int], data: list[int]): list[int] {
+    return if (strong) { hmacSha384(key, data) } else { hmacSha256(key, data) };
+}
+
+func extract(strong: bool, salt: list[int], secret: list[int]): list[int] {
+    let macOf = func(key: list[int], data: list[int]) => mac(strong, key, data);
+    return hkdfExtract(macOf, hashSize(strong), salt, secret);
+}
+
+## HKDF-Expand-Label: `size` bytes from a secret, for the use that `label` names.
+pub func expandLabel(strong: bool, secret: list[int], label: string, context: list[int], size: int): list[int] {
+    let name = utf8("tls13 " + label);
+    let info = Writer();
+    safe {
+        info.u16be(size);
+        info.u8(name.len());
+        info.put(name);
+        info.u8(context.len());
+        info.put(context);
+    }
+    let macOf = func(key: list[int], data: list[int]) => mac(strong, key, data);
+    return hkdfExpand(macOf, hashSize(strong), secret, info.bytes(), size);
+}
+
+func deriveSecret(strong: bool, secret: list[int], label: string, transcript: list[int]): list[int] {
+    return expandLabel(strong, secret, label, hashOf(strong, transcript), hashSize(strong));
+}
+
+func keysOf(strong: bool, secret: list[int]): DirectionKeys {
+    let size = if (strong) { 32 } else { 16 };
+    return DirectionKeys(
+        key = expandLabel(strong, secret, "key", [], size),
+        nonce = expandLabel(strong, secret, "iv", [], NONCE_SIZE)
+    );
+}
+
+func prove(strong: bool, secret: list[int], transcript: list[int]): list[int] {
+    let key = expandLabel(strong, secret, "finished", [], hashSize(strong));
+    return mac(strong, key, hashOf(strong, transcript));
+}

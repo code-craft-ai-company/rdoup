@@ -1,9 +1,10 @@
 @mode(host.dual)
 
-# tls.client: the client side of TLS 1.2 (RFC 5246), as much of it as Remote Desktop needs.
+# tls.client: the client side of TLS 1.3 (RFC 8446) and 1.2 (RFC 5246), as much of them as Remote Desktop needs. The
+# server chooses the version in its hello, and the two part ways there.
 #
 # It offers one family of cipher suites, the good one: a fresh elliptic-curve key for every connection (ECDHE, so a
-# stolen server key does not open recorded sessions), signed by the server's RSA key, with AES-GCM for the data.
+# stolen server key does not open recorded sessions), signed by the server's RSA key, with AES-GCM for the data. In 1.3 nothing else is left to choose.
 #
 # Remote Desktop servers sign their own certificates, so there is no authority to ask. This class proves that the
 # server holds the certificate's key; whether it is the right server is for its user to decide, by the certificate's
@@ -12,18 +13,20 @@
 # Like a session it does no input or output: bytes come in through `receive` and go out through `takeOutput`.
 
 from base.queue import (ByteQueue);
-from base.wire import (ProtocolError, Reader, Writer, utf8);
+from base.wire import (ProtocolError, Reader, Writer, toHex, utf8);
 from loup.crypto.curve.p256 import (P256);
 from loup.crypto.curve.x25519 import (x25519, x25519Base);
 from loup.crypto.encoding.der import (derInteger, derTLV);
 from loup.crypto.hash.sha256 import (sha256);
-from loup.crypto.hash.sha512 import (sha384);
+from loup.crypto.hash.sha512 import (sha384, sha512);
 from loup.crypto.mac.hmac import (hmacSha256, hmacSha384);
 from loup.crypto.math.uint import (fromBytesBE, toBytesBE);
 from loup.crypto.pke.ecdh import (ecdhP256);
 from loup.crypto.pke.rsa import (rsaVerifyPkcs1Sha256, rsaVerifyPkcs1Sha384, rsaVerifyPkcs1Sha512);
+from loup.crypto.pke.rsa_pss import (rsaPssVerifyHash);
 from loup.crypto.x509.certificate import (x509PublicKeyBytes);
 from tls.records import (RecordLayer, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE);
+from tls.schedule import (DirectionKeys, Schedule, hashOf);
 
 pub enum TlsState {
     Handshaking,
@@ -33,6 +36,10 @@ pub enum TlsState {
 }
 
 const VERSION: int = 0x0303;
+const VERSION_1_3: int = 0x0304;
+## The suites of TLS 1.3 say nothing about keys and signatures, which are chosen apart.
+const AES128_SHA256: int = 0x1301;
+const AES256_SHA384: int = 0x1302;
 const ECDHE_RSA_AES128_SHA256: int = 0xc02f;
 const ECDHE_RSA_AES256_SHA384: int = 0xc030;
 const GROUP_P256: int = 23;
@@ -40,23 +47,35 @@ const GROUP_X25519: int = 29;
 const RSA_SHA256: int = 0x0401;
 const RSA_SHA384: int = 0x0501;
 const RSA_SHA512: int = 0x0601;
+## The same with the newer padding (PSS), the only one in TLS 1.3.
+const PSS_SHA256: int = 0x0804;
+const PSS_SHA384: int = 0x0805;
+const PSS_SHA512: int = 0x0806;
 
 const EXT_GROUPS: int = 10;
 const EXT_POINT_FORMATS: int = 11;
 const EXT_SIGNATURES: int = 13;
 const EXT_MASTER_SECRET: int = 23;
+const EXT_VERSIONS: int = 43;
+const EXT_KEYS: int = 51;
 const EXT_RENEGOTIATION: int = 0xff01;
 
 const HELLO_REQUEST: int = 0;
 const CLIENT_HELLO: int = 1;
 const SERVER_HELLO: int = 2;
 const NEW_TICKET: int = 4;
+const ENCRYPTED_EXTENSIONS: int = 8;
 const CERTIFICATE: int = 11;
 const SERVER_KEY: int = 12;
 const CERTIFICATE_REQUEST: int = 13;
 const SERVER_DONE: int = 14;
+const CERTIFICATE_PROOF: int = 15;
 const CLIENT_KEY: int = 16;
 const FINISHED: int = 20;
+const KEY_UPDATE: int = 24;
+## "DOWNGRD"
+const DOWNGRADED: string = "444f574e475244";
+const NOT_ITS_OWN: string = "TLS: the server could not prove that the certificate is its own";
 ## No handshake message is honestly this large.
 const LARGEST_MESSAGE: int = 262144;
 
@@ -92,6 +111,11 @@ pub class TlsClient {
     var certificateDer: list[int] = [];
     var certificateKey: list[int] = [];
     var certificateAsked: bool = false;
+    ## TLS 1.3: the keys, once the server chose that version; and the secret halves of the two keys in the hello.
+    var schedule: Option[Schedule] = None;
+    var secretKeys: list[list[int]] = [];
+    ## What names the server's wish for a certificate, to be repeated in the answer.
+    var askedAs: list[int] = [];
     var group: int = 0;
     var serverPoint: list[int] = [];
     var master: list[int] = [];
@@ -182,6 +206,9 @@ pub class TlsClient {
                 this.messages.put(content);
                 this.readMessages();
             }
+        } else if (kind == CHANGE_CIPHER_SPEC and this.schedule.is_some()) {
+            # it means nothing in TLS 1.3
+            return;
         } else if (kind == CHANGE_CIPHER_SPEC) {
             if (this.serverKey.len() == 0 or this.serverSealed) {
                 throw ProtocolError("TLS: the server changed its keys at the wrong time");
@@ -240,13 +267,21 @@ pub class TlsClient {
     modifier func readMessage(kind: int, message: list[int]): void {
         match this.current {
             TlsState.Open => {
-                # after the handshake a server may ask for a new one; a client may ignore that
-                if (kind != HELLO_REQUEST) {
+                # after the handshake a server may ask for a new one, or give a ticket for the next connection; a client
+                # may ignore both
+                let ticket = kind == NEW_TICKET and this.schedule.is_some();
+                if (kind == KEY_UPDATE and this.schedule.is_some()) {
+                    this.renewKeys(message);
+                } else if (kind != HELLO_REQUEST and not ticket) {
                     throw ProtocolError("TLS: the handshake began again");
                 }
                 return;
             },
             _ => {},
+        }
+        if (this.schedule.is_some()) {
+            this.readModern(kind, message);
+            return;
         }
         let body = Reader(message, 4);
         # two messages are optional, each before the one that is expected
@@ -262,8 +297,8 @@ pub class TlsClient {
         this.transcript = this.transcript + message;
         safe {
             if (kind == SERVER_HELLO) {
-                this.readHello(body);
                 this.expected = CERTIFICATE;
+                this.readHello(body);
             } else if (kind == CERTIFICATE) {
                 this.readCertificate(body);
                 this.expected = SERVER_KEY;
@@ -296,7 +331,9 @@ pub class TlsClient {
             # no session to resume
             body.u8(0);
             # cipher suites: a length, then the numbers
-            body.u16be(4);
+            body.u16be(8);
+            body.u16be(AES256_SHA384);
+            body.u16be(AES128_SHA256);
             body.u16be(ECDHE_RSA_AES256_SHA384);
             body.u16be(ECDHE_RSA_AES128_SHA256);
             # compression: none
@@ -304,7 +341,12 @@ pub class TlsClient {
             body.u8(0);
             let extensions = Writer();
             putNumbers(extensions, EXT_GROUPS, [GROUP_X25519, GROUP_P256]);
-            putNumbers(extensions, EXT_SIGNATURES, [RSA_SHA256, RSA_SHA384, RSA_SHA512]);
+            putNumbers(extensions, EXT_SIGNATURES, [PSS_SHA256, PSS_SHA384, PSS_SHA512, RSA_SHA256, RSA_SHA384,
+                RSA_SHA512]);
+            # the versions, the best first
+            extensions.u16be(EXT_VERSIONS);
+            extensions.put([0, 5, 4, 3, 4, 3, 3]);
+            this.offerKeys(extensions);
             extensions.u16be(EXT_POINT_FORMATS);
             extensions.put([0, 2, 1, 0]);
             extensions.u16be(EXT_MASTER_SECRET);
@@ -317,33 +359,180 @@ pub class TlsClient {
         this.sendMessage(CLIENT_HELLO, body.bytes());
     }
 
+    ## TLS 1.3 saves a round trip: the client sends a key for each curve, and the server answers with its own for one.
+    safe modifier func offerKeys(target: Writer): void {
+        let makeRandom = this.random;
+        let keys = Writer();
+        for (group in [GROUP_X25519, GROUP_P256]) {
+            let secretKey = makeRandom(32);
+            this.secretKeys.push(secretKey);
+            let point = pointOf(group, secretKey);
+            keys.u16be(group);
+            keys.u16be(point.len());
+            keys.put(point);
+        }
+        let out = target;
+        out.u16be(EXT_KEYS);
+        out.u16be(keys.len() + 2);
+        out.u16be(keys.len());
+        out.put(keys.bytes());
+    }
+
     safe modifier func readHello(body: Reader): void {
         # a local name for the same reader: a parameter may only be read
         let hello = body;
         if (hello.u16be() != VERSION) {
-            throw ProtocolError("the server does not offer TLS 1.2");
+            throw ProtocolError("the server does not offer TLS 1.2 or 1.3");
         }
         this.serverRandom = hello.take(32);
         hello.skip(hello.u8());
         let suite = hello.u16be();
-        if (suite != ECDHE_RSA_AES256_SHA384 and suite != ECDHE_RSA_AES128_SHA256) {
-            throw ProtocolError("TLS: the server chose a cipher that was not offered");
-        }
-        this.strong = suite == ECDHE_RSA_AES256_SHA384;
         if (hello.u8() != 0) {
             throw ProtocolError("TLS: the server chose a compression that was not offered");
         }
+        var modern = false;
         if (hello.remaining() >= 2) {
             hello.skip(2);
             while (hello.remaining() >= 4) {
                 let kind = hello.u16be();
-                hello.skip(hello.u16be());
+                let content = Reader(hello.take(hello.u16be()));
                 if (kind == EXT_MASTER_SECRET) {
                     this.boundSecret = true;
+                } else if (kind == EXT_VERSIONS) {
+                    modern = content.u16be() == VERSION_1_3;
+                } else if (kind == EXT_KEYS and content.remaining() > 4) {
+                    this.group = content.u16be();
+                    this.serverPoint = content.take(content.u16be());
                 }
             }
         }
+        if (modern) {
+            this.strong = suite == AES256_SHA384;
+            if (suite != AES256_SHA384 and suite != AES128_SHA256) {
+                throw ProtocolError("TLS: the server chose a cipher that was not offered");
+            }
+            this.startModern();
+            return;
+        }
+        this.strong = suite == ECDHE_RSA_AES256_SHA384;
+        if (suite != ECDHE_RSA_AES256_SHA384 and suite != ECDHE_RSA_AES128_SHA256) {
+            throw ProtocolError("TLS: the server chose a cipher that was not offered");
+        }
+        # a server that knows TLS 1.3 marks its random number when it chooses 1.2. This client offered 1.3, so somebody
+        # on the way changed the offer.
+        if (toHex(this.serverRandom.slice(24, 31)) == DOWNGRADED) {
+            throw ProtocolError("TLS: somebody on the way weakened the connection");
+        }
     }
+
+    # --- TLS 1.3 ----------------------------------------------------------------------------------------------------
+
+    ## After the hellos everything is sealed.
+    safe modifier func startModern(): void {
+        if (this.serverPoint.len() == 0) {
+            throw ProtocolError("TLS: the server wants a curve that was not offered");
+        }
+        let secretKey = this.secretKeys[if (this.group == GROUP_X25519) { 0 } else { 1 }];
+        let schedule = Schedule(this.strong, agree(this.group, this.serverPoint, secretKey));
+        schedule.startHandshake(this.transcript);
+        this.schedule = Some(schedule);
+        this.secretKeys = [];
+        this.readWith(schedule.serverKeys());
+        this.writeWith(schedule.clientKeys());
+        this.expected = ENCRYPTED_EXTENSIONS;
+    }
+
+    ## Changes the server's keys. A message that is not whole yet would be half under each.
+    safe modifier func readWith(keys: DirectionKeys): void {
+        if (this.messages.available() > 0) {
+            throw ProtocolError("TLS: the server changed its keys at the wrong time");
+        }
+        this.records.protectReading(keys.key, keys.nonce);
+    }
+
+    safe modifier func writeWith(keys: DirectionKeys): void {
+        this.records.protectWriting(keys.key, keys.nonce);
+    }
+
+    ## Reads the server's part of the handshake: its extensions, its certificate, the proof that it holds the
+    ## certificate's key, and the proof that it saw the same messages.
+    modifier func readModern(kind: int, message: list[int]): void {
+        let asks = kind == CERTIFICATE_REQUEST and this.expected == CERTIFICATE;
+        if (kind != this.expected and not asks) {
+            throw ProtocolError(i"TLS: message {$ kind $} came where {$ this.expected $} belongs");
+        }
+        let before = this.transcript;
+        this.transcript = this.transcript + message;
+        let body = Reader(message, 4);
+        safe {
+            if (kind == ENCRYPTED_EXTENSIONS) {
+                this.expected = CERTIFICATE;
+            } else if (kind == CERTIFICATE_REQUEST) {
+                this.certificateAsked = true;
+                this.askedAs = body.take(body.u8());
+            } else if (kind == CERTIFICATE) {
+                body.skip(body.u8());
+                this.readCertificate(body);
+                this.expected = CERTIFICATE_PROOF;
+            } else if (kind == CERTIFICATE_PROOF) {
+                let scheme = body.u16be();
+                let signature = body.take(body.u16be());
+                # the old padding is not allowed here
+                let allowed = scheme == PSS_SHA256 or scheme == PSS_SHA384 or scheme == PSS_SHA512;
+                let signedPart = provedText(hashOf(this.strong, before));
+                if (not allowed or not verifySignature(this.certificateKey, scheme, signedPart, signature)) {
+                    throw ProtocolError(NOT_ITS_OWN);
+                }
+                this.expected = FINISHED;
+            } else if (kind == FINISHED) {
+                this.finishModern(before, body.rest());
+            }
+        }
+    }
+
+    safe modifier func finishModern(before: list[int], proof: list[int]): void {
+        match this.schedule {
+            Some(schedule) => {
+                if (not sameBytes(proof, schedule.serverProof(before))) {
+                    throw ProtocolError("TLS: the server saw a different handshake");
+                }
+                # the keys of the data depend on what was said up to here, and not on the client's answer
+                let said = this.transcript;
+                if (this.certificateAsked) {
+                    # an empty chain: this client has no certificate
+                    this.sendMessage(CERTIFICATE, [this.askedAs.len()] + this.askedAs + [0, 0, 0]);
+                }
+                this.sendMessage(FINISHED, schedule.clientProof(this.transcript));
+                schedule.startData(said);
+                this.readWith(schedule.serverKeys());
+                this.writeWith(schedule.clientKeys());
+                this.transcript = [];
+                this.current = TlsState.Open;
+            },
+            None => {},
+        }
+    }
+
+    ## The server takes new keys, and may ask the client to do the same.
+    modifier func renewKeys(message: list[int]): void {
+        match this.schedule {
+            Some(schedule) => {
+                safe {
+                    schedule.renewServer();
+                    this.readWith(schedule.serverKeys());
+                    if (message.len() == 5 and message[4] == 1) {
+                        # the last message under the old key says that the new one follows
+                        this.write(HANDSHAKE, [KEY_UPDATE, 0, 0, 1, 0]);
+                        schedule.renewClient();
+                        this.writeWith(schedule.clientKeys());
+                    }
+                }
+            },
+            None => {},
+        }
+    }
+
+    # --- TLS 1.2 ----------------------------------------------------------------------------------------------------
 
     safe modifier func readCertificate(body: Reader): void {
         let chain = body;
@@ -369,7 +558,7 @@ pub class TlsClient {
         let signature = exchange.take(exchange.u16be());
         let message = this.clientRandom + this.serverRandom + signedPart;
         if (not verifySignature(this.certificateKey, scheme, message, signature)) {
-            throw ProtocolError("TLS: the server could not prove that the certificate is its own");
+            throw ProtocolError(NOT_ITS_OWN);
         }
     }
 
@@ -381,7 +570,8 @@ pub class TlsClient {
         }
         let makeRandom = this.random;
         let secretKey = makeRandom(32);
-        let (point, agreed) = agree(this.group, this.serverPoint, secretKey);
+        let agreed = agree(this.group, this.serverPoint, secretKey);
+        let point = pointOf(this.group, secretKey);
         this.sendMessage(CLIENT_KEY, [point.len()] + point);
 
         # the secrets of both directions, from what was agreed
@@ -401,7 +591,7 @@ pub class TlsClient {
     }
 
     func transcriptHash(): list[int] {
-        return if (this.strong) { sha384(this.transcript) } else { sha256(this.transcript) };
+        return hashOf(this.strong, this.transcript);
     }
 
     modifier func readFinished(proof: list[int]): void {
@@ -457,11 +647,42 @@ func verifySignature(key: list[int], scheme: int, message: list[int], signature:
     if (scheme == RSA_SHA512) {
         return rsaVerifyPkcs1Sha512(modulus, exponent, message, signature);
     }
+    if (scheme == PSS_SHA256) {
+        let hash = func(data: list[int]) => sha256(data);
+        return rsaPssVerifyHash(modulus, exponent, hash, 32, sha256(message), signature, 32);
+    }
+    if (scheme == PSS_SHA384) {
+        let hash = func(data: list[int]) => sha384(data);
+        return rsaPssVerifyHash(modulus, exponent, hash, 48, sha384(message), signature, 48);
+    }
+    if (scheme == PSS_SHA512) {
+        let hash = func(data: list[int]) => sha512(data);
+        return rsaPssVerifyHash(modulus, exponent, hash, 64, sha512(message), signature, 64);
+    }
     throw ProtocolError("TLS: the server signed in a way that was not offered");
 }
 
-## The Diffie-Hellman step: this side's public point, and the secret both sides arrive at.
-func agree(group: int, theirs: list[int], secretKey: list[int]): tuple[list[int], list[int]] {
+## What the server signs in TLS 1.3: 64 spaces, a sentence, a zero, and the hash of what was said.
+func provedText(hash: list[int]): list[int] {
+    var out: list[int] = [];
+    for (i in 0..64) {
+        out.push(32);
+    }
+    return out + utf8("TLS 1.3, server CertificateVerify") + [0] + hash;
+}
+
+## The public key that goes with a secret one.
+func pointOf(group: int, secretKey: list[int]): list[int] {
+    if (group == GROUP_X25519) {
+        return x25519Base(secretKey);
+    }
+    let curve = P256();
+    let own = curve.combBaseG(fromBytesBE(secretKey));
+    return [4] + toBytesBE(curve.affineX(own), 32) + toBytesBE(affineY(curve, own), 32);
+}
+
+## The Diffie-Hellman step: the secret that both sides arrive at.
+func agree(group: int, theirs: list[int], secretKey: list[int]): list[int] {
     if (group == GROUP_X25519 and theirs.len() == 32) {
         let agreed = x25519(secretKey, theirs);
         var any = 0;
@@ -471,13 +692,10 @@ func agree(group: int, theirs: list[int], secretKey: list[int]): tuple[list[int]
         if (any == 0) {
             throw ProtocolError("TLS: the server's key is not a proper one");
         }
-        return (x25519Base(secretKey), agreed);
+        return agreed;
     }
     if (group == GROUP_P256 and theirs.len() == 65 and theirs[0] == 4) {
-        let curve = P256();
-        let own = curve.combBaseG(fromBytesBE(secretKey));
-        let point = [4] + toBytesBE(curve.affineX(own), 32) + toBytesBE(affineY(curve, own), 32);
-        return (point, ecdhP256(secretKey, theirs.slice(1, 33), theirs.slice(33, 65)));
+        return ecdhP256(secretKey, theirs.slice(1, 33), theirs.slice(33, 65));
     }
     throw ProtocolError("TLS: the server chose a curve that was not offered");
 }

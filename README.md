@@ -62,7 +62,7 @@ Read `src/base` first; the rest builds on it.
 | `src/base` | What a session is (`session.loup`), the remote screen, pointer shapes, byte readers and writers, text encodings, Inflate |
 | `src/vnc` | VNC: the session, the sign-ins, the ZRLE pictures, key names |
 | `src/rdp` | Remote Desktop: the session, the opening messages, NTLM and CredSSP, two kinds of compressed pictures, pointer shapes, the clipboard |
-| `src/tls` | A TLS 1.2 client, for Remote Desktop |
+| `src/tls` | A client for TLS 1.3 and 1.2, for Remote Desktop |
 | `src/legacy` | MD4, MD5, DES and RC4. Broken, and required by the two protocols. Not for anything else |
 | `src/link` | Sockets: one module over a table of calls, and a table for each operating system |
 | `src/app` | The window: the form, the keyboard, the pointer, the clipboard, fitting the remote screen, remembered certificates |
@@ -92,7 +92,7 @@ bytes to send, so that a test can play the server, and `app.connection` can join
 | Clipboard text | Both ways with TigerVNC and xrdp. VNC itself carries only Western European characters |
 | Remote Desktop | xrdp (TLS), and FreeRDP's shadow server (Network Level Authentication). Not yet tried with Windows |
 
-Not there yet: sound, copying files and pictures, several monitors, TLS 1.3,
+Not there yet: sound, copying files and pictures, several monitors,
 and Remote Desktop licences (a Windows server with the Remote Desktop Services role may ask for one).
 
 ## Licence

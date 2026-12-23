@@ -7,6 +7,7 @@ from base.wire import (toHex, fromHex, utf8);
 from loup.crypto.aead.aesgcm import (aesgcmSeal);
 from tls.gcm import (Gcm);
 from tls.client import (prf);
+from tls.schedule import (expandLabel);
 
 func counting(count: int): list[int] {
     var out: list[int] = [];
@@ -64,4 +65,11 @@ func test_prf_sha256(): void {
     let seed = fromHex("a0ba9f936cda311827a6f796ffd5198c");
     let out = prf(false, secret, "test label", seed, 32);
     expectEq(toHex(out), "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a", "P_SHA256");
+}
+
+func test_tls_1_3_keys(): void {
+    # RFC 8448 section 3: the server's keys for the handshake
+    let secret = fromHex("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38");
+    expectEq(toHex(expandLabel(false, secret, "key", [], 16)), "3fce516009c21727d0f2e4e86ee403bc", "key");
+    expectEq(toHex(expandLabel(false, secret, "iv", [], 12)), "5d313eb2671276ee13000b30", "nonce");
 }
