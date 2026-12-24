@@ -13,12 +13,11 @@ from loup.ui.text_host import (sourceOf, textString);
 from loup.ui.backend.contract import (Platform);
 from loup.ui.controls.button import (ButtonContent, buttonContentOf, buttonInvokes, buttonNew);
 from loup.ui.controls.host import (controlsUseTheme);
-from loup.ui.controls.ids import (CUSTOM_TEXT);
-from loup.ui.controls.text import (textMake, textPaint, textSetColor, textSetLayout);
+from loup.ui.controls.text import (textMake, textSetColor, textSetLayout);
 from loup.ui.controls.textfield import (TextField, textFieldNew, textFieldOptions, textFieldSetPlaceholder,
     textFieldSetText);
 from loup.ui.controls.textfield_ops import (TextFieldStyle, textFieldStyle);
-from loup.ui.core.element import (ElementStore, NodeId, appendChild);
+from loup.ui.core.element import (NodeId, appendChild);
 from loup.ui.core.focus import (focusDefer);
 from loup.ui.core.layout import (Alignment);
 from loup.ui.core.props import (CornerRadius, setCornerRadius, setHorizontalAlignment, setLayoutTransform,
@@ -27,8 +26,6 @@ from loup.ui.core.ui import (Ui, UiCore);
 from loup.ui.items.layout import (ExtentMode, linearLayout);
 from loup.ui.items.select import (SelectionMode);
 from loup.ui.items.view import (ItemsOptions, itemsOptions);
-from loup.ui.paint.list import (FragmentStore);
-from loup.ui.paint.scene import (PaintBox, scenePainter);
 from loup.ui.platform.defaults import (platformRows);
 from loup.ui.text.dejavu_data import (bundledFaceChunks);
 from loup.ui.text.para import (TextTrimming);
@@ -102,15 +99,6 @@ pub safe func loadLook(edits ui: Ui, platform: Platform): Result[void, UiError] 
     return themeBuild(edits: look, edits: builder, ThemeSource(rows = lookRow, platform = platformRows(platform)));
 }
 
-## Paints a text with Loup UI's painter, which in version 1.36 breaks lines at the width that it is given in dots, as if
-## that were in units. They differ on a screen with small dots, where a long text would leave its place. The half unit
-## makes up for places being whole dots.
-safe func paintText(reads elements: ElementStore, node: NodeId, place: PaintBox,
-        edits fragments: FragmentStore): Result[void, UiError] {
-    let width = place.w / place.sx + Fixed.from(1).divInt(2);
-    return textPaint(elements, node, PaintBox(w = width, h = place.h, sx = place.sx, sy = place.sy), edits: fragments);
-}
-
 ## Paints everything light or dark.
 pub safe func useAppearance(edits ui: Ui, appearance: Appearance): Result[void, UiError] {
     let variant = match appearance {
@@ -118,8 +106,7 @@ pub safe func useAppearance(edits ui: Ui, appearance: Appearance): Result[void, 
         Appearance.Light => VARIANT_LIGHT,
         Appearance.Dark => VARIANT_DARK,
     };
-    controlsUseTheme(edits: ui, look, variant)?;
-    return scenePainter(edits: ui.core.scene, CUSTOM_TEXT, paintText);
+    return controlsUseTheme(edits: ui, look, variant);
 }
 
 ## A piece of text: `letters` is one of the theme's TY_ sizes, `colour` one of its C_ roles. Long text goes on on the

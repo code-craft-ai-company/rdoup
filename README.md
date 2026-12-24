@@ -27,8 +27,9 @@ how a real Loup program is put together.
 You need Loup 1.36 or later and the source tree of the Loup toolchain next to this repository, as `../loup`, for the
 packages `loup.ui` and `loup.crypto`.
 
-Take the source tree from Loup's main branch, of 23 December 2026 (`5d20c855`) or later. With the Loup UI of 1.36.1, RDOUP
-works, but the memory it uses grows fast.
+Take the source tree from Loup's main branch, of 24 December 2026 (`8778251e`) or later. With an older one RDOUP works,
+but long texts leave their place on a screen with small dots, and with the Loup UI of 1.36.1 the memory it uses grows
+fast.
 
 On Linux (a Wayland desktop):
 
